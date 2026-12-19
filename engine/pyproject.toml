@@ -18,3 +18,8 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.8",
 ]
+
+[tool.pytest.ini_options]
+# PoC 스크립트를 테스트에서 바로 import할 수 있게 poc 폴더를 경로에 추가합니다.
+pythonpath = ["poc"]
+testpaths = ["tests"]
