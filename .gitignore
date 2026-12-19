@@ -1,0 +1,22 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# 실행 데이터
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Node (3단계부터)
+node_modules/
+dist/
+out/
+
+# OS / 에디터
+.DS_Store
+.idea/
+.vscode/
