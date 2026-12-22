@@ -1,0 +1,66 @@
+{
+  "$defs": {
+    "AuthCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "enum": [
+            "claude",
+            "codex"
+          ],
+          "title": "Agent",
+          "type": "string"
+        },
+        "detail": {
+          "title": "Detail",
+          "type": "string"
+        },
+        "method": {
+          "enum": [
+            "subscription",
+            "api_key",
+            "unknown",
+            "not_logged_in",
+            "not_installed"
+          ],
+          "title": "Method",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent",
+        "method",
+        "detail"
+      ],
+      "title": "AuthCheck",
+      "type": "object"
+    },
+    "BillingMode": {
+      "enum": [
+        "subscription",
+        "api_key"
+      ],
+      "title": "BillingMode",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "agents": {
+      "items": {
+        "$ref": "#/$defs/AuthCheck"
+      },
+      "title": "Agents",
+      "type": "array"
+    },
+    "billing_mode": {
+      "$ref": "#/$defs/BillingMode"
+    }
+  },
+  "required": [
+    "billing_mode",
+    "agents"
+  ],
+  "title": "Status",
+  "type": "object"
+}

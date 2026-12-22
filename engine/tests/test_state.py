@@ -1,0 +1,30 @@
+import pytest
+
+from banjang.state import (
+    TRANSITIONS,
+    InvalidTransition,
+    RunState,
+    is_terminal,
+    transition,
+)
+
+
+def test_transition_matrix():
+    expected = {
+        "created": {"implementing", "failed"},
+        "implementing": {"testing", "failed", "usage_limited"},
+        "testing": {"reviewing", "implementing", "failed"},
+        "reviewing": {"awaiting_approval", "implementing", "failed"},
+        "awaiting_approval": {"merging", "rejected", "failed"},
+        "merging": {"succeeded", "failed"},
+    }
+    for state in RunState:
+        allowed = expected.get(state.value, set())
+        assert isinstance(TRANSITIONS[state], frozenset)
+        assert is_terminal(state) == (not allowed)
+        for target in RunState:
+            if target.value in allowed:
+                assert transition(state, target) is target
+            else:
+                with pytest.raises(InvalidTransition):
+                    transition(state, target)

@@ -1,0 +1,17 @@
+name: fix-divide
+repo: ../../banjang-playground
+base: HEAD
+task: |
+  calc.py의 divide가 0으로 나눌 때 ValueError를 던지게 고쳐 주세요.
+agent:
+  kind: claude
+  model: sonnet
+  timeout_seconds: 300
+tests:
+  command: ["uvx", "pytest", "-q"]
+  timeout_seconds: 120
+review:
+  kind: none
+limits:
+  max_retries: 2
+  run_timeout_seconds: 1800

@@ -1,0 +1,15 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "workflow_path": {
+      "pattern": "\\S",
+      "title": "Workflow Path",
+      "type": "string"
+    }
+  },
+  "required": [
+    "workflow_path"
+  ],
+  "title": "StartRequest",
+  "type": "object"
+}

@@ -1,0 +1,160 @@
+"""완료와 전이가 함께 저장된 단계는 건너뛰고, 시작만 남은 단계는 다시 실행합니다.
+
+최소 한 번 실행하므로 병합처럼 외부 효과가 있는 단계는 중복 호출에 대비해야 합니다.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .adapters.base import AgentResult, AgentStatus
+from .replay import RunSnapshot, replay
+from .retry import MAX_RETRIES, feedback_prompt, tail
+from .runner import CommandResult
+from .state import RunState, is_terminal, transition
+from .store import EventStore
+
+
+@dataclass(frozen=True)
+class ReviewResult:
+    approved: bool
+    feedback: str
+    retryable: bool = True
+
+
+@dataclass
+class Steps:
+    implement: Callable[[str], AgentResult]
+    run_tests: Callable[[], CommandResult]
+    review: Callable[[], ReviewResult]
+    merge: Callable[[], CommandResult]
+    cost: dict = field(default_factory=dict, init=False)
+    failure: Callable[[], str | None] = lambda: None
+
+
+class Orchestrator:
+    def __init__(self, store: EventStore, steps: Steps, max_retries: int = MAX_RETRIES):
+        if max_retries < 0:
+            raise ValueError("재시도 횟수는 0 이상이어야 합니다.")
+        self.store = store
+        self.steps = steps
+        self.max_retries = max_retries
+
+    def start(self, task: str, repo: Path) -> str:
+        run_id = self.store.start_run(task, repo)
+        self.advance(run_id)
+        return run_id
+
+    def resume(self, run_id: str) -> RunSnapshot:
+        return self.advance(run_id)
+
+    def approve(self, run_id: str) -> RunSnapshot:
+        return self._decide(run_id, RunState.MERGING, "승인")
+
+    def reject(self, run_id: str, reason: str) -> RunSnapshot:
+        return self._decide(run_id, RunState.REJECTED, reason)
+
+    def _decide(self, run_id: str, target: RunState, reason: str) -> RunSnapshot:
+        events = self.store.events(run_id)
+        state = replay(events).state
+        transition(state, target)
+        if error := self.steps.failure():
+            target, reason = RunState.FAILED, error
+        self.store.append_events(
+            run_id,
+            [
+                (
+                    "state_changed",
+                    {"from": state.value, "to": target.value, "reason": reason},
+                )
+            ],
+            len(events),
+        )
+        return self.advance(run_id)
+
+    def advance(self, run_id: str) -> RunSnapshot:
+        run = self.store.run(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        while True:
+            events = self.store.events(run_id)
+            snap = replay(events)
+            state = snap.state
+            if is_terminal(state):
+                if run["finished_at"] is None:
+                    self.store.finish_run(run_id, state.value)
+                return snap
+            error = self.steps.failure()
+            if not error and state is RunState.AWAITING_APPROVAL:
+                return snap
+
+            seq = len(events)
+            batch = []
+            if error:
+                target, reason = RunState.FAILED, error
+            elif state is RunState.CREATED:
+                target, reason = RunState.IMPLEMENTING, "작업 시작"
+            else:
+                step = {"step": state.value, "attempt": snap.attempt}
+                self.store.append_events(
+                    run_id,
+                    [("step_started", {**step, "summary": f"{snap.attempt}회차 시작"})],
+                    seq,
+                )
+                seq += 1
+                self.steps.cost.clear()
+                target, reason = self._execute(run["task"], snap)
+                if not is_terminal(target) and (error := self.steps.failure()):
+                    target, reason = RunState.FAILED, error
+                step.update(self.steps.cost)
+                batch.append(("step_finished", {**step, "summary": reason[:500]}))
+            transition(state, target)
+            change = {"from": state.value, "to": target.value, "reason": reason}
+            if state is RunState.CREATED:
+                change["max_retries"] = self.max_retries
+            batch.append(("state_changed", change))
+            self.store.append_events(run_id, batch, seq)
+
+    def _execute(self, task: str, snap: RunSnapshot) -> tuple[RunState, str]:
+        limit = self.max_retries if snap.max_retries is None else snap.max_retries
+        retry = RunState.IMPLEMENTING if snap.attempt <= limit else RunState.FAILED
+        if snap.state is RunState.IMPLEMENTING:
+            prompt = task
+            if snap.feedback_source is RunState.TESTING:
+                prompt = f"{task}\n\n{snap.last_feedback}"
+            elif snap.feedback_source is RunState.REVIEWING:
+                prompt = f"{task}\n\n검토 수정 요청:\n{snap.last_feedback}"
+            result = self.steps.implement(prompt)
+            if result.status is AgentStatus.USAGE_LIMITED:
+                return RunState.USAGE_LIMITED, result.summary or "사용량 제한"
+            if result.status is AgentStatus.NOT_RUN:
+                return RunState.FAILED, result.summary or "구현 실행 불가"
+            # 오류로 끝나도 일부 변경이 남을 수 있어 테스트로 판정합니다.
+            return RunState.TESTING, result.summary[:500] or result.status.value
+        if snap.state is RunState.TESTING:
+            test = self.steps.run_tests()
+            if test.error:
+                return RunState.FAILED, test.error
+            if test.ok:
+                return RunState.REVIEWING, "테스트 통과"
+            if retry is RunState.IMPLEMENTING:
+                # 복원 시 원래 작업을 중복해서 붙이지 않도록 피드백 부분만 저장합니다.
+                return retry, feedback_prompt("", test).strip()
+            log = tail(f"{test.stdout}\n{test.stderr}".strip())
+            return RunState.FAILED, log or f"테스트 종료 코드 {test.exit_code}"
+        if snap.state is RunState.REVIEWING:
+            review = self.steps.review()
+            if review.approved:
+                return RunState.AWAITING_APPROVAL, review.feedback or "검토 통과"
+            return (
+                retry if review.retryable else RunState.FAILED,
+                review.feedback or "수정 요청",
+            )
+        if snap.state is RunState.MERGING:
+            merge = self.steps.merge()
+            if merge.ok:
+                return RunState.SUCCEEDED, "병합 성공"
+            return RunState.FAILED, merge.error or tail(
+                merge.stderr
+            ) or f"병합 종료 코드 {merge.exit_code}"
+        raise ValueError(snap.state)

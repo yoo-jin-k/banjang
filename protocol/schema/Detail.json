@@ -1,0 +1,128 @@
+{
+  "$defs": {
+    "Event": {
+      "additionalProperties": false,
+      "properties": {
+        "seq": {
+          "minimum": 1,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "type": {
+          "title": "Type",
+          "type": "string"
+        },
+        "payload": {
+          "additionalProperties": true,
+          "title": "Payload",
+          "type": "object"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "type",
+        "payload",
+        "created_at"
+      ],
+      "title": "Event",
+      "type": "object"
+    },
+    "Run": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "task": {
+          "title": "Task",
+          "type": "string"
+        },
+        "repo": {
+          "title": "Repo",
+          "type": "string"
+        },
+        "status": {
+          "title": "Status",
+          "type": "string"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Finished At"
+        }
+      },
+      "required": [
+        "id",
+        "task",
+        "repo",
+        "status",
+        "created_at",
+        "finished_at"
+      ],
+      "title": "Run",
+      "type": "object"
+    },
+    "RunState": {
+      "enum": [
+        "created",
+        "implementing",
+        "testing",
+        "reviewing",
+        "awaiting_approval",
+        "merging",
+        "succeeded",
+        "failed",
+        "usage_limited",
+        "rejected"
+      ],
+      "title": "RunState",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "run": {
+      "$ref": "#/$defs/Run"
+    },
+    "state": {
+      "$ref": "#/$defs/RunState"
+    },
+    "attempt": {
+      "title": "Attempt",
+      "type": "integer"
+    },
+    "events": {
+      "items": {
+        "$ref": "#/$defs/Event"
+      },
+      "title": "Events",
+      "type": "array"
+    }
+  },
+  "required": [
+    "run",
+    "state",
+    "attempt",
+    "events"
+  ],
+  "title": "Detail",
+  "type": "object"
+}

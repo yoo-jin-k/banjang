@@ -1,0 +1,14 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "diff": {
+      "title": "Diff",
+      "type": "string"
+    }
+  },
+  "required": [
+    "diff"
+  ],
+  "title": "Diff",
+  "type": "object"
+}

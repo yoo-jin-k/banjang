@@ -1,0 +1,15 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "reason": {
+      "pattern": "\\S",
+      "title": "Reason",
+      "type": "string"
+    }
+  },
+  "required": [
+    "reason"
+  ],
+  "title": "RejectRequest",
+  "type": "object"
+}

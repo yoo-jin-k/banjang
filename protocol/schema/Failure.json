@@ -1,0 +1,41 @@
+{
+  "$defs": {
+    "Error": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "enum": [
+            "not_found",
+            "conflict",
+            "invalid",
+            "unauthorized",
+            "forbidden"
+          ],
+          "title": "Code",
+          "type": "string"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "title": "Error",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "error": {
+      "$ref": "#/$defs/Error"
+    }
+  },
+  "required": [
+    "error"
+  ],
+  "title": "Failure",
+  "type": "object"
+}

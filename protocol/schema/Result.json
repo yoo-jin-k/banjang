@@ -1,0 +1,36 @@
+{
+  "$defs": {
+    "RunState": {
+      "enum": [
+        "created",
+        "implementing",
+        "testing",
+        "reviewing",
+        "awaiting_approval",
+        "merging",
+        "succeeded",
+        "failed",
+        "usage_limited",
+        "rejected"
+      ],
+      "title": "RunState",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "title": "Id",
+      "type": "string"
+    },
+    "state": {
+      "$ref": "#/$defs/RunState"
+    }
+  },
+  "required": [
+    "id",
+    "state"
+  ],
+  "title": "Result",
+  "type": "object"
+}

@@ -1,0 +1,27 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "const": "ready",
+      "title": "Type",
+      "type": "string"
+    },
+    "port": {
+      "maximum": 65535,
+      "minimum": 1,
+      "title": "Port",
+      "type": "integer"
+    },
+    "token": {
+      "title": "Token",
+      "type": "string"
+    }
+  },
+  "required": [
+    "type",
+    "port",
+    "token"
+  ],
+  "title": "Ready",
+  "type": "object"
+}

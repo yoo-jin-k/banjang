@@ -1,0 +1,40 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "const": "subscribe",
+      "title": "Type",
+      "type": "string"
+    },
+    "run_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Run Id"
+    },
+    "after_seq": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "After Seq"
+    }
+  },
+  "required": [
+    "type",
+    "run_id"
+  ],
+  "title": "Subscribe",
+  "type": "object"
+}

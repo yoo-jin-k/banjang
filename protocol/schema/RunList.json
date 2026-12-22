@@ -1,0 +1,57 @@
+{
+  "$defs": {
+    "Run": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "task": {
+          "title": "Task",
+          "type": "string"
+        },
+        "repo": {
+          "title": "Repo",
+          "type": "string"
+        },
+        "status": {
+          "title": "Status",
+          "type": "string"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Finished At"
+        }
+      },
+      "required": [
+        "id",
+        "task",
+        "repo",
+        "status",
+        "created_at",
+        "finished_at"
+      ],
+      "title": "Run",
+      "type": "object"
+    }
+  },
+  "items": {
+    "$ref": "#/$defs/Run"
+  },
+  "title": "RunList",
+  "type": "array"
+}
