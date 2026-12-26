@@ -137,6 +137,10 @@ class ChatReply(LeadProposal):
     warning: str | None = None
 
 
+class ReviseRequest(Message):
+    feedback: str = Field(pattern=r"\S", max_length=4000)
+
+
 class RejectRequest(Message):
     reason: str = Field(pattern=r"\S")
 
@@ -289,6 +293,7 @@ SCHEMAS = (
     ChatReply,
     CompactReply,
     RejectRequest,
+    ReviseRequest,
     RunList,
     Detail,
     Diff,

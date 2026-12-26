@@ -14,6 +14,7 @@ from starlette.exceptions import HTTPException as StarletteError
 
 from .. import billing, lead, scheduler
 from ..git import GitError, git
+from ..orchestrator import RUN_TIMEOUT
 from ..replay import replay
 from ..state import RunState, is_terminal
 from ..store import EventStore
@@ -36,6 +37,7 @@ from .models import (
     ProjectTestsRequest,
     RejectRequest,
     Result,
+    ReviseRequest,
     RunList,
     StartRequest,
     Subscribe,
@@ -226,7 +228,8 @@ def create_app(
             if initial and state != RunState.CREATED:
                 raise HTTPException(409, "이미 시작한 작업입니다.")
             if is_terminal(state) or (
-                action in {"approve", "reject"} and state != RunState.AWAITING_APPROVAL
+                action in {"approve", "reject", "revise"}
+                and state != RunState.AWAITING_APPROVAL
             ):
                 raise HTTPException(409, "현재 상태에서는 요청을 처리할 수 없습니다.")
             if action == "resume" and any(
@@ -396,6 +399,7 @@ def create_app(
         action: str,
         reason: str = "",
         initial: bool = False,
+        accepted: asyncio.Future | None = None,
     ) -> Result:
         processed = False
         try:
@@ -403,6 +407,18 @@ def create_app(
                 closing(EventStore(path)) as store,
                 reserve(store, key, action, initial) as plan_id,
             ):
+                if action == "revise":
+                    assert accepted is not None
+                    try:
+                        WorkflowRun.open(store, key).revise(reason)
+                    except ValueError as exc:
+                        raise HTTPException(409, str(exc)) from exc
+                    except (OSError, RuntimeError) as exc:
+                        raise HTTPException(409, "작업 폴더를 확인해 주세요.") from exc
+                    # 같은 예약 안에서 기록만 먼저 알리고 실행 슬롯을 기다립니다.
+                    result = Result(id=key, state=RunState.IMPLEMENTING)
+                    loop.call_soon_threadsafe(accepted.set_result, result)
+                    action, reason = "resume", ""
                 processed = True
                 try:
                     if plan_id and action == "resume":
@@ -412,9 +428,35 @@ def create_app(
                             runner(store, key, action, reason)
                     else:
                         runner(store, key, action, reason)
-                except billing.BillingError as exc:
-                    raise HTTPException(409, str(exc)) from exc
                 except Exception as exc:
+                    events = store.events(key)
+                    snap = replay(events)
+                    if snap.revising:
+                        error = WorkflowRun.open(store, key).failure()
+                        recoverable = error in {None, RUN_TIMEOUT}
+                        reason = "의견을 반영하는 중 실행이 중단됐습니다."
+                        if isinstance(exc, billing.BillingError):
+                            reason = str(exc)
+                        target = (
+                            RunState.AWAITING_APPROVAL
+                            if recoverable
+                            else RunState.FAILED
+                        )
+                        payload = {
+                            "from": snap.state.value,
+                            "to": target.value,
+                            "reason": error or reason,
+                        }
+                        if recoverable:
+                            payload["revision_failed"] = True
+                        store.append_events(
+                            key, [("state_changed", payload)], len(events)
+                        )
+                        if not recoverable:
+                            store.finish_run(key, target.value)
+                        return Result(id=key, state=target)
+                    if isinstance(exc, billing.BillingError):
+                        raise HTTPException(409, str(exc)) from exc
                     # 예외에 명령 인자나 경로가 포함될 수 있어 공개 메시지만 기록합니다.
                     current = detail(store, key)
                     if any(e.type == "worktree_created" for e in current.events):
@@ -481,6 +523,7 @@ def create_app(
         task = asyncio.create_task(work)
         tasks.add(task)
         task.add_done_callback(tasks.discard)
+        return task
 
     @app.post("/api/plans")
     async def start_plan(body: PlanRequest) -> PlanStarted:
@@ -503,6 +546,31 @@ def create_app(
         (key,) = await asyncio.to_thread(lambda: register([resolve(body)]))
         schedule(background(key))
         return Result(id=key, state=RunState.CREATED)
+
+    async def revise_background(key: str, feedback: str, accepted: asyncio.Future):
+        try:
+            await asyncio.to_thread(
+                execute,
+                asyncio.get_running_loop(),
+                key,
+                "revise",
+                feedback,
+                accepted=accepted,
+            )
+        except (HTTPException, sqlite3.Error):
+            if not accepted.done():
+                raise
+
+    @app.post("/api/runs/{key}/revise")
+    async def revise(key: str, body: ReviseRequest) -> Result:
+        accepted = asyncio.get_running_loop().create_future()
+        task = schedule(revise_background(key, body.feedback, accepted))
+        # 요청이 취소돼도 접수 신호와 실행은 취소하지 않습니다.
+        await asyncio.wait((accepted, task), return_when=asyncio.FIRST_COMPLETED)
+        if accepted.done():
+            return accepted.result()
+        task.result()
+        raise RuntimeError("의견 접수 전에 실행이 종료됐습니다.")
 
     @app.post("/api/runs/{key}/approve")
     async def approve(key: str) -> Result:

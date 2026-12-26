@@ -1,7 +1,15 @@
 from pathlib import Path
 
 import pytest
-from e2e_orchestration import diff_summary, exit_code, finished, parse_args, summarize
+from e2e_orchestration import (
+    diff_summary,
+    exit_code,
+    finished,
+    parse_args,
+    run_plan,
+    same_worktree,
+    summarize,
+)
 
 ARGS = ["--repo", "/tmp/example", "--message", "함수를 추가해 주세요."]
 
@@ -15,6 +23,12 @@ def test_defaults():
     assert args.decision == "reject"
     assert args.wait_seconds == 900
     assert args.max_tasks == 2
+    assert args.revise == []
+
+
+def test_revise_preserves_order_and_whitespace():
+    args = parse_args(ARGS + ["--revise", " 가 ", "--revise", "나" * 4000])
+    assert args.revise == [" 가 ", "나" * 4000]
 
 
 def test_options():
@@ -43,6 +57,9 @@ def test_options():
     "extra",
     [
         ["--repo", "."],
+        ["--revise", ""],
+        ["--revise", " \n"],
+        ["--revise", "가" * 4001],
         ["--max-tasks", "0"],
         ["--wait-seconds", "-1"],
         ["--decision", "merge"],
@@ -100,3 +117,66 @@ def test_diff_counts_files_beyond_preview():
         "lines": 82,
         "preview": lines[:80],
     }
+
+
+def test_summary_uses_last_approval_transition():
+    state = "awaiting_approval"
+    failed = {"to": state, "revision_failed": True, "reason": "검사 실패"}
+    events = [{"type": "state_changed", "payload": failed}]
+    detail = {"state": state, "attempt": 2, "events": events}
+    summary = summarize({}, detail)
+    assert summary["revision_failed"] is True
+    assert summary["reason"] == "검사 실패"
+    events.append({"type": "state_changed", "payload": {"to": state}})
+    summary = summarize({}, detail)
+    assert not summary.get("revision_failed")
+    assert summary["reason"] == ""
+
+
+def test_same_worktree_requires_matching_recorded_paths():
+    def created(path):
+        return {"type": "worktree_created", "payload": {"path": path}}
+
+    before = {"events": [created("/one")]}
+    assert same_worktree(before, before)
+    assert not same_worktree(before, {"events": [created("/one"), created("/two")]})
+    assert not same_worktree({"events": []}, {"events": []})
+
+
+def test_failed_revision_blocks_approval(monkeypatch):
+    options = ["--skip-tests", "--revise", "수정", "--decision", "approve"]
+    args = parse_args(ARGS + options)
+    state = "awaiting_approval"
+    events = [{"type": "worktree_created", "payload": {"path": "/one"}}]
+    failure = {"to": state, "reason": "검사 실패", "revision_failed": True}
+    responses = {
+        "/api/status": {"agents": [{"agent": "claude", "method": "subscription"}]},
+        "/api/project-tests": {},
+        "/api/chat": {
+            "tasks": [{"id": "one"}],
+            "reply": "",
+            "files": [],
+            "context": "",
+            "warning": "",
+        },
+        "/api/plans": {"runs": [{"id": "one", "run_id": "123"}]},
+        "/api/runs/123/diff": {"diff": "diff --git a/file b/file"},
+        "/api/runs/123/revise": {"state": "implementing"},
+    }
+
+    def request(client, path, body=None):
+        if path == "/api/runs/123":
+            return {"state": state, "attempt": len(events), "events": events.copy()}
+        if path.endswith("/revise"):
+            assert body == {"feedback": "수정"}
+            events.append({"type": "state_changed", "payload": failure})
+        return responses[path]
+
+    monkeypatch.setattr("e2e_orchestration.request", request)
+    result = {}
+    assert run_plan(None, args, result) == 1
+    (revision,) = result["revisions"]
+    assert revision["reason"] == "검사 실패"
+    assert revision["attempt"] == 2
+    assert revision["same_worktree"]
+    assert revision["files"] == ["file"]

@@ -507,3 +507,54 @@ def test_parallel_children_share_two_slots(tmp_path, flow):
             release.set()
     assert sorted(children) == sorted(row["run_id"] for row in rows[1:])
     assert peak == 2
+
+
+def test_parallel_revisions_and_dependent(tmp_path, flow):
+    path = tmp_path / "db"
+    config = load_workflow(flow).model_dump(mode="json")
+    with closing(EventStore(path)) as store:
+        keys = store.start_plan(
+            dict.fromkeys("abcd", config), {"a": [], "b": [], "c": [], "d": ["a"]}
+        )
+        for name in "abc":
+            wiring.WorkflowRun.resume_job(store, keys[name]).execute()
+
+    lock = Lock()
+    two, release, child = Event(), Event(), Event()
+    running = peak = 0
+
+    def runner(store, key, action, reason):
+        nonlocal running, peak
+        if key == keys["d"]:
+            child.set()
+        with lock:
+            running += 1
+            peak = max(peak, running)
+            if running == 2:
+                two.set()
+        try:
+            release.wait(10)
+            wiring.WorkflowRun.resume_job(store, key).execute(action, reason)
+        finally:
+            with lock:
+                running -= 1
+
+    app = create_app(path, "test", runner=runner)
+    urls = {name: "/api/runs/" + key for name, key in keys.items()}
+    with TestClient(app, headers=HEADERS) as client:
+        try:
+            for name in "abc":
+                result = client.post(urls[name] + "/revise", json={"feedback": name})
+                assert result.json()["state"] == "implementing"
+            assert two.wait(5)
+            assert client.get(urls["d"]).json()["state"] == "created"
+            assert client.post(urls["d"] + "/resume").status_code == 409
+        finally:
+            release.set()
+    assert peak == 2 and not child.is_set()
+    with TestClient(create_app(path, "test", runner=runner), headers=HEADERS) as client:
+        assert client.post(urls["a"] + "/approve").json()["state"] == "succeeded"
+        assert child.wait(5)
+    with closing(EventStore(path)) as store:
+        for name in "bcd":
+            wiring.WorkflowRun.open(store, keys[name]).execute("reject", "종료")

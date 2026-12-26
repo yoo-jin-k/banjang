@@ -24,7 +24,7 @@ from .git import (
     matches_worktree,
     remove_worktree,
 )
-from .orchestrator import Orchestrator, ReviewResult, Steps
+from .orchestrator import RUN_TIMEOUT, Orchestrator, ReviewResult, Steps
 from .replay import RunSnapshot, replay
 from .retry import tail
 from .runner import CommandResult, run_command
@@ -302,13 +302,13 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
             return failed
         return execute(tests.command, tests.timeout_seconds)
 
-    def review():
+    def review(task=workflow.task):
         if workflow.review.kind == "none":
             return ReviewResult(True, "검토 생략")
         prompt = (
             "파일을 수정하지 말고 다음 작업과 변경 내용을 검토해 주세요. "
             '응답은 {"approved": true 또는 false, "feedback": "검토 의견"} 형식의 JSON만 작성하세요.\n'
-            f"{workflow.task}\n{worktree_diff(worktree)}"
+            f"{task}\n{worktree_diff(worktree)}"
         )
         result = invoke(prompt, read_only=True)
         if result.status is not AgentStatus.SUCCESS:
@@ -324,6 +324,7 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
             workflow.title or commit_title(workflow.task, workflow.name),
             run_tests,
         ),
+        review_task=review,
         test_success="테스트 생략" if skipped else "테스트 통과",
         merge_success=(
             "테스트 관문 없이 병합 성공"
@@ -420,8 +421,10 @@ class WorkflowRun:
         started_at = next(
             (
                 event["created_at"]
-                for event in events
+                for event in reversed(events)
                 if event["type"] == "state_changed"
+                and event["payload"]["from"] in {"created", "awaiting_approval"}
+                and event["payload"]["to"] == "implementing"
             ),
             next(e["created_at"] for e in events if e["type"] == "worktree_created"),
         )
@@ -430,16 +433,41 @@ class WorkflowRun:
         )
         return cls(store, run_id, workflow, wt, deadline)
 
+    def revise(self, feedback: str) -> None:
+        if not feedback.strip() or len(feedback) > 4000:
+            raise ValueError("의견을 1자 이상 4000자 이하로 적어 주세요.")
+        events = self.store.events(self.run_id)
+        if replay(events).state != RunState.AWAITING_APPROVAL:
+            raise ValueError("승인 대기 중에만 의견을 보낼 수 있습니다.")
+        if error := self.failure():
+            raise ValueError(error)
+        if self.workflow.billing is billing.BillingMode.SUBSCRIPTION:
+            billing.require_subscription(
+                billing.check_auth(self.workflow.agent.kind, self.worktree.path)
+            )
+        marker = _git_path(self.worktree.path, "banjang-test-head")
+        if marker.exists():
+            if _dirty(self.worktree.path):
+                raise ValueError("테스트가 남긴 파일을 정리한 뒤 다시 요청해 주세요.")
+            marker.unlink()
+        payload = {
+            "from": "awaiting_approval",
+            "to": "implementing",
+            "reason": feedback,
+        }
+        self.store.append_events(self.run_id, [("state_changed", payload)], len(events))
+        self.deadline = self.open(self.store, self.run_id).deadline
+
     def failure(self) -> str | None:
-        if datetime.now(UTC) >= self.deadline:
-            state = replay(self.store.events(self.run_id)).state
-            if state not in {RunState.AWAITING_APPROVAL, RunState.MERGING}:
-                return "실행 시간 초과"
         wt = self.worktree
         if not (wt.path / ".git").is_file():
             return "작업 트리가 없습니다."
         if not self._matches_worktree():
             return "작업 브랜치가 다릅니다."
+        if datetime.now(UTC) >= self.deadline:
+            state = replay(self.store.events(self.run_id)).state
+            if state not in {RunState.AWAITING_APPROVAL, RunState.MERGING}:
+                return RUN_TIMEOUT
         return None
 
     def _matches_worktree(self) -> bool:

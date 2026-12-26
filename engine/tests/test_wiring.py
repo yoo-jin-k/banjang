@@ -562,3 +562,91 @@ def test_previous_workflow(job, monkeypatch):
     assert previous.workflow.tests.setup is None
     assert previous.execute().state is RunState.AWAITING_APPROVAL
     assert "테스트 생략" in reasons(previous)
+
+
+def test_resume_revision_and_merge(job, monkeypatch):
+    from banjang.adapters import claude
+    from banjang.adapters.base import AgentResult, AgentStatus
+
+    job.execute()
+    job.deadline = datetime.now(UTC) - timedelta(days=1)
+    job.revise("첫 의견")
+    reopened = WorkflowRun.open(job.store, job.run_id)
+    assert job.deadline == reopened.deadline > datetime.now(UTC)
+    prompts = []
+
+    def agent(prompt, cwd, read_only=False, **kwargs):
+        assert cwd == job.worktree.path
+        prompts.append(prompt)
+        if read_only:
+            return AgentResult(AgentStatus.SUCCESS, '{"approved":true,"feedback":""}')
+        assert (cwd / "b").read_text() == "added\n"
+        (cwd / "b").write_text("revised\n")
+        return AgentResult(AgentStatus.SUCCESS, "완료")
+
+    monkeypatch.setattr(claude, "run_agent", agent)
+    assert reopened.execute().state == RunState.AWAITING_APPROVAL
+    assert len(prompts) == 2 and all("첫 의견" in text for text in prompts)
+    assert reopened.execute("approve").state == RunState.SUCCEEDED
+    assert (job.worktree.repo / "b").read_text() == "revised\n"
+
+
+@pytest.mark.parametrize(
+    "failure", ["not_run", "limit", "tests", "error", "review", "timeout"]
+)
+def test_revision_failure_keeps_worktree(job, monkeypatch, failure):
+    from banjang.adapters import claude
+    from banjang.adapters.base import AgentResult, AgentStatus
+
+    job.execute()
+    job.revise("수정해 주세요")
+    path = job.worktree.path
+
+    def agent(prompt, cwd, **kwargs):
+        if failure == "tests":
+            (cwd / "a").write_text("invalid")
+        status = {
+            "not_run": AgentStatus.NOT_RUN,
+            "limit": AgentStatus.USAGE_LIMITED,
+        }.get(failure, AgentStatus.SUCCESS)
+        return AgentResult(status, "중단")
+
+    monkeypatch.setattr(claude, "run_agent", agent)
+    if failure == "error":
+        job.workflow.tests.command = [str(path / "missing")]
+    if failure == "timeout":
+        job.deadline = datetime.now(UTC)
+    snap = job.execute()
+    assert snap.state == RunState.AWAITING_APPROVAL
+    payload = job.store.events(job.run_id)[-1]["payload"]
+    assert payload["revision_failed"] is True and payload["reason"]
+    assert (path / "b").read_text() == "added\n"
+    if failure == "tests":
+        assert (path / "a").read_text() == "invalid"
+        assert job.execute("approve").state == RunState.AWAITING_APPROVAL
+    assert job.execute("reject", "보류").state == RunState.REJECTED
+
+
+def test_revise_after_merge_test_artifacts(job):
+    job.execute()
+    wt = job.worktree
+    job.workflow.tests.command = [
+        sys.executable,
+        "-c",
+        "open('artifact', 'w').close(); exit(1)",
+    ]
+    assert job.execute("approve").state == RunState.AWAITING_APPROVAL
+    name = git(wt.path, "rev-parse", "--git-path", "banjang-test-head")
+    marker = wt.path / name.strip()
+    before = job.store.events(job.run_id)
+    with pytest.raises(ValueError, match="테스트가 남긴 파일"):
+        job.revise("다시")
+    assert marker.exists() and job.store.events(job.run_id) == before
+    (wt.path / "artifact").unlink()
+    job.revise("추가 파일")
+    assert not marker.exists()
+    (wt.path / "extra").write_text("추가")
+    resumed = WorkflowRun.open(job.store, job.run_id)
+    assert resumed.execute().state == RunState.AWAITING_APPROVAL
+    assert resumed.execute("approve").state == RunState.SUCCEEDED
+    assert (wt.repo / "extra").read_text() == "추가"

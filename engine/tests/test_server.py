@@ -1,3 +1,4 @@
+import asyncio
 import json
 import selectors
 import subprocess
@@ -6,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 from threading import Event
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketDenialResponse
@@ -497,3 +499,96 @@ def test_compact(client, chat_body, monkeypatch):
     response = client.post("/api/chat/compact", json=chat_body)
     assert response.status_code == 409 and "원문" not in response.text
     assert response.json()["error"]["message"]
+
+
+def test_revise_reservation_and_validation(tmp_path, flow, db, monkeypatch):
+    from banjang import billing
+
+    started, finish = Event(), Event()
+
+    def runner(store, key, action, reason):
+        started.set()
+        finish.wait(5)
+        WorkflowRun.open(store, key).execute(action, reason)
+
+    job = WorkflowRun.start(db, load_workflow(flow))
+    key = job.run_id
+    url = f"/api/runs/{key}"
+    body = {"feedback": "  의견\n"}
+    app = create_app(tmp_path / "db", "test", runner=runner)
+    with TestClient(app, headers={"Authorization": "Bearer test"}) as client:
+        assert client.post(url + "/revise", json=body).status_code == 409
+        job.execute()
+        before = db.events(key)
+        for data in ({"feedback": " \n"}, {"feedback": "가" * 4001}, {**body, "x": 1}):
+            assert client.post(url + "/revise", json=data).status_code == 422
+        with monkeypatch.context() as patch:
+            denied = billing.AuthCheck(
+                agent="claude", method="not_logged_in", detail="로그인 필요"
+            )
+            patch.setattr(billing, "check_auth", lambda *_: denied)
+            assert client.post(url + "/revise", json=body).status_code == 409
+            assert db.events(key) == before
+        try:
+            response = client.post(url + "/revise", json=body)
+            assert response.json() == {"id": key, "state": "implementing"}
+            assert started.wait(5)
+            assert client.get(url).json()["state"] == "implementing"
+            assert db.events(key)[-1]["payload"]["reason"] == body["feedback"]
+            for action in ("revise", "approve", "reject", "resume"):
+                data = {"reason": "보류"} if action == "reject" else body
+                assert client.post(url + "/" + action, json=data).status_code == 409
+        finally:
+            finish.set()
+    job.execute("reject", "종료")
+    with TestClient(app, headers={"Authorization": "Bearer test"}) as client:
+        assert client.post(url + "/revise", json=body).status_code == 409
+
+
+def test_revise_unexpected_error_releases_run(tmp_path, db, flow, monkeypatch):
+    def fail(self, feedback):
+        raise LookupError("접수 전 오류")
+
+    job = WorkflowRun.start(db, load_workflow(flow))
+    job.execute()
+    url = f"/api/runs/{job.run_id}"
+    monkeypatch.setattr(WorkflowRun, "revise", fail)
+    app = create_app(tmp_path / "db", "test", runner=fake)
+
+    async def check():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+            headers={"Authorization": "Bearer test"},
+        ) as client:
+            with pytest.raises(LookupError, match="접수 전 오류"):
+                await client.post(url + "/revise", json={"feedback": "수정"})
+            response = await client.post(url + "/reject", json={"reason": "종료"})
+            assert response.status_code == 200
+
+    asyncio.run(asyncio.wait_for(check(), timeout=5))
+    job.execute("reject", "종료")
+
+
+def test_revise_marker_conflict_and_release(client, db, flow):
+    from banjang.git import git
+
+    job = WorkflowRun.start(db, load_workflow(flow))
+    job.execute()
+    url = f"/api/runs/{job.run_id}/revise"
+    path = job.worktree.path
+    name = git(path, "rev-parse", "--git-path", "banjang-test-head").strip()
+    marker = path / name
+    marker.write_text(git(path, "rev-parse", "HEAD").strip())
+    before = db.events(job.run_id)
+    response = client.post(url, json={"feedback": "수정"})
+    assert response.status_code == 409
+    message = "테스트가 남긴 파일을 정리한 뒤 다시 요청해 주세요."
+    assert response.json()["error"]["message"] == message
+    assert marker.exists() and db.events(job.run_id) == before
+    marker.unlink()
+    response = client.post(
+        url.removesuffix("revise") + "reject", json={"reason": "종료"}
+    )
+    assert response.status_code == 200
+    job.execute("reject", "종료")

@@ -14,6 +14,8 @@ from .runner import CommandResult
 from .state import RunState, is_terminal, transition
 from .store import EventStore
 
+RUN_TIMEOUT = "실행 시간 초과"
+
 
 @dataclass(frozen=True)
 class ReviewResult:
@@ -32,6 +34,7 @@ class Steps:
     failure: Callable[[], str | None] = lambda: None
     merge_success: str = "병합 성공"
     test_success: str = "테스트 통과"
+    review_task: Callable[[str], ReviewResult] | None = None
 
 
 class Orchestrator:
@@ -106,12 +109,23 @@ class Orchestrator:
                 seq += 1
                 self.steps.cost.clear()
                 target, reason = self._execute(run["task"], snap)
-                if not is_terminal(target) and (error := self.steps.failure()):
+                if snap.revising or not is_terminal(target):
+                    error = self.steps.failure()
+                if error:
                     target, reason = RunState.FAILED, error
                 step.update(self.steps.cost)
                 batch.append(("step_finished", {**step, "summary": reason[:500]}))
+            revision_failed = (
+                snap.revising
+                and target in {RunState.FAILED, RunState.USAGE_LIMITED}
+                and error in {None, RUN_TIMEOUT}
+            )
+            if revision_failed:
+                target = RunState.AWAITING_APPROVAL
             transition(state, target)
             change = {"from": state.value, "to": target.value, "reason": reason}
+            if revision_failed:
+                change["revision_failed"] = True
             if state is RunState.CREATED:
                 change["max_retries"] = self.max_retries
             batch.append(("state_changed", change))
@@ -119,8 +133,10 @@ class Orchestrator:
 
     def _execute(self, task: str, snap: RunSnapshot) -> tuple[RunState, str]:
         limit = self.max_retries if snap.max_retries is None else snap.max_retries
-        retry = RunState.IMPLEMENTING if snap.attempt <= limit else RunState.FAILED
+        attempt = snap.attempt - snap.revision_offset
+        retry = RunState.IMPLEMENTING if attempt <= limit else RunState.FAILED
         if snap.state is RunState.IMPLEMENTING:
+            task = snap.prompt(task)
             prompt = task
             if snap.feedback_source is RunState.TESTING:
                 prompt = f"{task}\n\n{snap.last_feedback}"
@@ -145,7 +161,10 @@ class Orchestrator:
             log = tail(f"{test.stdout}\n{test.stderr}".strip())
             return RunState.FAILED, log or f"테스트 종료 코드 {test.exit_code}"
         if snap.state is RunState.REVIEWING:
-            review = self.steps.review()
+            if snap.revisions and self.steps.review_task:
+                review = self.steps.review_task(snap.prompt(task))
+            else:
+                review = self.steps.review()
             if review.approved:
                 return RunState.AWAITING_APPROVAL, review.feedback or "검토 통과"
             return (

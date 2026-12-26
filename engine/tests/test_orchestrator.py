@@ -190,3 +190,30 @@ def test_batch_rolls_back_on_serialization_error(store, tmp_path):
             len(before),
         )
     assert store.events(key) == before
+
+
+def test_revision_retry_budget_and_prompts(store, steps, tmp_path):
+    steps.run_tests.side_effect = [FAIL, PASS, FAIL, PASS, PASS, PASS]
+    steps.review.side_effect = [
+        ReviewResult(True, ""),
+        ReviewResult(True, ""),
+        ReviewResult(False, "검토 로그"),
+        ReviewResult(True, ""),
+    ]
+    engine = Orchestrator(store, steps, max_retries=1)
+    key = engine.start("원래 작업", tmp_path)
+    for i, text in enumerate(["첫 의견", "두 번째 의견"], 1):
+        store.append(
+            key,
+            "state_changed",
+            {"from": "awaiting_approval", "to": "implementing", "reason": text},
+        )
+        snap = Orchestrator(store, steps).resume(key)
+        assert snap.state == RunState.AWAITING_APPROVAL and snap.attempt == 2 + 2 * i
+    prompts = [call.args[0] for call in steps.implement.call_args_list]
+    assert "실패 로그" in prompts[3] and "첫 의견" in prompts[3]
+    for prompt in prompts[4:]:
+        assert prompt.index("원래 작업") < prompt.index("첫 의견")
+        assert prompt.index("첫 의견") < prompt.index("이번 요청")
+        assert "두 번째 의견" in prompt
+    assert "검토 로그" in prompts[5]

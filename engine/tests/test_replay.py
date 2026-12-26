@@ -54,3 +54,27 @@ def test_replay_counts_only_transitions():
 def test_invalid_history(event):
     with pytest.raises(InvalidTransition):
         replay([event])
+
+
+@pytest.mark.parametrize("step", ["implementing", "testing"])
+def test_first_attempt_cannot_skip_review(step):
+    events = [change("created", "implementing")]
+    if step == "testing":
+        events.append(change("implementing", "testing"))
+    events.append(change(step, "awaiting_approval"))
+    with pytest.raises(InvalidTransition):
+        replay(events)
+
+
+def test_old_history_then_revision():
+    events = [
+        change("created", "implementing"),
+        change("implementing", "testing"),
+        change("testing", "reviewing"),
+        change("reviewing", "awaiting_approval"),
+    ]
+    assert replay(events) == RunSnapshot(RunState.AWAITING_APPROVAL, 1)
+    events.append(change("awaiting_approval", "implementing", "  의견 원문\n"))
+    snap = replay(events)
+    assert snap.revisions == ("  의견 원문\n",)
+    assert snap.attempt == 2 and snap.revision_offset == 1

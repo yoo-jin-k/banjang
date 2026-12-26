@@ -1,0 +1,16 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "feedback": {
+      "maxLength": 4000,
+      "pattern": "\\S",
+      "title": "Feedback",
+      "type": "string"
+    }
+  },
+  "required": [
+    "feedback"
+  ],
+  "title": "ReviseRequest",
+  "type": "object"
+}

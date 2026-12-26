@@ -30,10 +30,18 @@ def positive(value: str) -> int:
     return number
 
 
+def feedback(value: str) -> str:
+    if not value.strip() or len(value) > 4000:
+        message = "의견은 1~4000자로 입력해 주세요. 공백만 입력할 수 없습니다."
+        raise argparse.ArgumentTypeError(message)
+    return value
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--message", required=True)
+    parser.add_argument("--revise", action="append", type=feedback, default=[])
     for role in ("lead", "worker"):
         parser.add_argument(f"--{role}", choices=("claude", "codex"), default="claude")
         parser.add_argument(f"--{role}-model")
@@ -65,20 +73,36 @@ def exit_code(states: list[str]) -> int:
 def summarize(run: dict, detail: dict) -> dict:
     state = detail["state"]
     implementation = ""
-    reason = ""
+    transition = {}
     for event in detail["events"]:
         data = event["payload"]
         if event["type"] == "step_finished" and data["step"] == "implementing":
             implementation = data["summary"][:500]
         if event["type"] == "state_changed" and data["to"] == state:
-            reason = data.get("reason", "")
-    return {
+            transition = data
+    summary = {
         **run,
         "state": state,
         "attempt": detail["attempt"],
         "implementation": implementation,
-        "reason": "" if state in READY else reason,
+        "reason": "" if state in READY else transition.get("reason", ""),
     }
+    if state == "awaiting_approval" and transition.get("revision_failed"):
+        summary["revision_failed"] = True
+        summary["reason"] = transition.get("reason", "")
+    return summary
+
+
+def worktree_path(detail: dict) -> str | None:
+    for event in reversed(detail["events"]):
+        if event["type"] == "worktree_created":
+            return event["payload"].get("path")
+    return None
+
+
+def same_worktree(before: dict, after: dict) -> bool:
+    path = worktree_path(before)
+    return bool(path) and path == worktree_path(after)
 
 
 def diff_summary(diff: str) -> dict:
@@ -133,6 +157,17 @@ def wait_for_runs(client, runs, seconds):
         if finished([item["state"] for item in details.values()]):
             return details
         time.sleep(min(5, remaining))
+
+
+def show_result(client, item):
+    show("요약", item)
+    if item["state"] == "awaiting_approval":
+        diff = request(client, f"/api/runs/{item['run_id']}/diff")["diff"]
+        changes = diff_summary(diff)
+        preview = changes.pop("preview")
+        item.update(changes)
+        show("변경", changes)
+        print("\n".join(preview), flush=True)
 
 
 def run_plan(client, args, result):
@@ -194,16 +229,36 @@ def run_plan(client, args, result):
     summaries = [summarize(run, details[run["run_id"]]) for run in runs]
     result["runs"] = summaries
     for item in summaries:
-        show("요약", item)
-        if item["state"] == "awaiting_approval":
-            diff = request(client, f"/api/runs/{item['run_id']}/diff")["diff"]
-            changes = diff_summary(diff)
-            preview = changes.pop("preview")
-            item.update(changes)
-            show("변경", changes)
-            print("\n".join(preview), flush=True)
+        show_result(client, item)
+
+    revisions = result["revisions"] = []
+    for opinion in args.revise:
+        if not summaries or summaries[0]["state"] != "awaiting_approval":
+            return 1
+        run = runs[0]
+        key = run["run_id"]
+        response = request(client, f"/api/runs/{key}/revise", {"feedback": opinion})
+        if response.get("state") != "implementing":
+            show("의견 접수 실패", response)
+            return 1
+        updated = wait_for_runs(client, [run], args.wait_seconds)
+        if updated is None:
+            print("대기 시간 초과. 서버 종료를 기다립니다.", flush=True)
+            return 4
+        item = summarize(run, updated[key])
+        item["same_worktree"] = same_worktree(details[key], updated[key])
+        details[key] = updated[key]
+        summaries[0] = item
+        show_result(client, item)
+        revisions.append(item.copy())
+        if item.get("revision_failed"):
+            break
 
     code = exit_code([item["state"] for item in summaries])
+    if any(item.get("revision_failed") for item in summaries):
+        if args.decision == "approve":
+            return 1
+        code = 1
     for item in summaries:
         if item["state"] != "awaiting_approval" or args.decision == "keep":
             continue
