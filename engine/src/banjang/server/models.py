@@ -12,7 +12,7 @@ from pydantic import (
 
 from ..billing import AgentName, Status
 from ..state import RunState
-from ..workflow import AgentChoice, TaskTitle
+from ..workflow import AgentChoice, TaskBranch, TaskTitle
 
 
 class Message(BaseModel):
@@ -50,6 +50,7 @@ class RunSource(Message):
 
 class StartRequest(RunSource):
     title: TaskTitle = None
+    branch: TaskBranch = None
     agent: AgentChoice | None = None
     task: str | None = Field(default=None, pattern=r"\S", max_length=4000)
 
@@ -79,6 +80,7 @@ class ChatRequest(Message):
 class ProposedTask(Message):
     id: str
     title: TaskTitle = None
+    branch: TaskBranch = None
     task: str = Field(pattern=r"\S", max_length=4000)
     depends_on: list[str] = Field(default_factory=list)
 

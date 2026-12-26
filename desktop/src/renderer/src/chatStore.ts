@@ -129,12 +129,14 @@ function restore(value: unknown): Content | null {
     worker: validAgent(data.worker) ? data.worker : defaultAgent,
     auto: data.auto !== false,
     messages: messages.map((turn) => {
-      if (turn.files === undefined) return turn
+      const cards = turn.cards.map((card) =>
+        card.branch == null || typeof card.branch === 'string' ? card : { ...card, branch: null })
+      if (turn.files === undefined) return { ...turn, cards }
       const files = turn.role === 'assistant' && Array.isArray(turn.files)
         ? turn.files.slice(0, 50).filter((file) =>
             validChatPath(file?.path) && Number.isSafeInteger(file.size) && file.size >= 0)
         : []
-      return { ...turn, files }
+      return { ...turn, cards, files }
     }),
   }
 }

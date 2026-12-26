@@ -19,7 +19,7 @@ from ..state import RunState, is_terminal
 from ..store import EventStore
 from ..usage import UsageCache
 from ..wiring import WAIT_FOR_MERGE, WorkflowRun, dependency_states
-from ..workflow import Tests, Workflow, load_workflow
+from ..workflow import Tests, Workflow, load_workflow, normalize_branch
 from . import auth
 from .login import Logins
 from .models import (
@@ -324,6 +324,7 @@ def create_app(
                 data = workflow.model_dump()
                 data["task"] = body.task
                 data["title"] = body.title
+                data["branch"] = body.branch
                 workflow = Workflow.model_validate(data)
         except (OSError, ValueError) as exc:
             raise HTTPException(422, "순서표 경로와 내용을 확인해 주세요.") from exc
@@ -373,6 +374,7 @@ def create_app(
                     repo=body.repo,
                     task=item.task,
                     title=item.title,
+                    branch=item.branch or normalize_branch(f"feature/{item.id}"),
                     agent=item.agent,
                 ),
                 settings,

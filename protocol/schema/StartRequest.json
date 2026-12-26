@@ -33,6 +33,28 @@
     }
   },
   "additionalProperties": false,
+  "anyOf": [
+    {
+      "properties": {
+        "workflow_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workflow_path"
+      ]
+    },
+    {
+      "properties": {
+        "repo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo"
+      ]
+    }
+  ],
   "properties": {
     "workflow_path": {
       "anyOf": [
@@ -59,6 +81,34 @@
       "default": null,
       "title": "Repo"
     },
+    "title": {
+      "anyOf": [
+        {
+          "maxLength": 60,
+          "minLength": 1,
+          "pattern": "^[^\\r\\n]+$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Title"
+    },
+    "branch": {
+      "anyOf": [
+        {
+          "pattern": "^(feature|fix|refactor|docs)/[a-z][a-z0-9]*(_[a-z0-9]+)*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Branch"
+    },
     "agent": {
       "anyOf": [
         {
@@ -83,45 +133,8 @@
       ],
       "default": null,
       "title": "Task"
-    },
-    "title": {
-      "anyOf": [
-        {
-          "maxLength": 60,
-          "minLength": 1,
-          "pattern": "^[^\\r\\n]+$",
-          "type": "string"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "title": "Title"
     }
   },
   "title": "StartRequest",
-  "type": "object",
-  "anyOf": [
-    {
-      "required": [
-        "workflow_path"
-      ],
-      "properties": {
-        "workflow_path": {
-          "type": "string"
-        }
-      }
-    },
-    {
-      "required": [
-        "repo"
-      ],
-      "properties": {
-        "repo": {
-          "type": "string"
-        }
-      }
-    }
-  ]
+  "type": "object"
 }

@@ -100,8 +100,8 @@ export function createApi({ port, token }: Connection) {
     compact: (body: ChatRequest) => request<{ summary: string; context: ContextUsage }>('/chat/compact', body),
     chat: (body: ChatRequest) => request<ChatReply>('/chat', body),
     startPlan: (body: PlanRequest) => request<PlanStarted>('/plans', body),
-    start: (path: string, agent?: AgentChoice, task?: string, repo?: string, title?: string | null) =>
-      request<Result>('/runs', { workflow_path: path || undefined, agent, task, repo, title }),
+    start: (path: string, agent?: AgentChoice, task?: string, repo?: string, title?: string | null, branch?: string | null) =>
+      request<Result>('/runs', { workflow_path: path || undefined, agent, task, repo, title, branch }),
     action: (id: string, action: Action, reason?: string) =>
       request<Result>(route(id) + '/' + action, action === 'reject' ? { reason } : {}),
   }

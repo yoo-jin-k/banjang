@@ -55,6 +55,24 @@ def test_plan_preflight(tmp_path, flow, monkeypatch):
         assert client.get("/api/runs", headers=HEADERS).json() == []
 
 
+def test_plan_branch_fallback(tmp_path, flow):
+    body = plan(flow, "file-viewer", "use-gpt", "1bad")
+    body["tasks"][0]["branch"] = "bad"
+    app = create_app(tmp_path / "db", "test", runner=lambda *_: None)
+    with TestClient(app, headers=HEADERS) as client:
+        runs = client.post("/api/plans", json=body).json()["runs"]
+        branches = {}
+        for row in runs:
+            events = client.get(f"/api/runs/{row['run_id']}").json()["events"]
+            loaded = next(e for e in events if e["type"] == "workflow_loaded")
+            branches[row["id"]] = loaded["payload"]["workflow"]["branch"]
+    assert branches == {
+        "file-viewer": "feature/file_viewer",
+        "use-gpt": None,
+        "1bad": None,
+    }
+
+
 def test_parallel_plan(tmp_path, flow):
     gate = Barrier(3, timeout=5)
     release = Event()
@@ -149,7 +167,7 @@ def test_worktree_creation_serialized(tmp_path, flow, monkeypatch):
     guard = Lock()
     names = []
 
-    def create(repo, base, *, name, prefix):
+    def create(repo, base, *, name, branch):
         with guard:
             names.append(name)
             if len(names) == 1:
@@ -157,7 +175,7 @@ def test_worktree_creation_serialized(tmp_path, flow, monkeypatch):
             elif not release.is_set():
                 overlap.set()
         release.wait(5)
-        return Worktree(repo, tmp_path / name, prefix + name)
+        return Worktree(repo, tmp_path / name, branch)
 
     def start(index):
         with closing(EventStore(tmp_path / str(index))) as store:
@@ -181,6 +199,7 @@ def test_chat_plan_record(tmp_path, flow, with_path):
     body = plan(flow, "fix")
     body["repo"] = str(original.repo)
     body["tasks"][0]["title"] = "입력 검증 추가"
+    body["tasks"][0]["branch"] = "fix/input-check"
     body["tasks"][0]["agent"] = {"kind": "codex", "model": "test"}
     if not with_path:
         del body["workflow_path"]
@@ -199,6 +218,7 @@ def test_chat_plan_record(tmp_path, flow, with_path):
     assert config["repo"] == str(original.repo)
     assert config["task"] == "작업 fix"
     assert config["title"] == "입력 검증 추가"
+    assert config["branch"] == "fix/input_check"
     assert config["agent"]["kind"] == "codex"
     assert config["agent"]["model"] == "test"
     if with_path:

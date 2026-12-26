@@ -402,7 +402,7 @@ test('폴더만으로 대화하고 순서표를 골라 편집한 카드를 실�
   const user = openChat(async (path, init) => {
     sent(path, JSON.parse(String(init.body)))
     return path.endsWith('/chat')
-      ? Response.json({ reply: '제안입니다', tasks: [{ id: 'fix', title: '목록 수정', task: '원본' }] })
+      ? Response.json({ reply: '제안입니다', tasks: [{ id: 'fix', title: '목록 수정', branch: 'fix/list_view', task: '원본' }] })
       : Response.json({ id: run.id, state: 'created' })
   })
   const input = screen.getByLabelText('메시지')
@@ -447,6 +447,7 @@ test('폴더만으로 대화하고 순서표를 골라 편집한 카드를 실�
     agent,
     task: '수정본',
     title: '목록 수정',
+    branch: 'fix/list_view',
   })
   await user.click(screen.getByText('보기'))
   expect(await screen.findByRole('heading', { name: run.task })).toBeVisible()
@@ -962,7 +963,7 @@ test('잘못된 파일 경로와 크기는 제외하고 대화는 복원한다',
 
 test('작업 제목을 카드에 표시하고 자동 맡기기와 대화 복원에 유지한다', async () => {
   updateConversation(currentChat().id, { repo: '/work/sample' })
-  const task = { id: 'fix', title: '입력 검증 추가', task: '입력 검증을 추가해 주세요.' }
+  const task = { id: 'fix', title: '입력 검증 추가', branch: 'feature/input_check', task: '입력 검증을 추가해 주세요.' }
   const plans = vi.fn()
   const reply = async (path: string, init: RequestInit) => {
     if (path === '/api/chat') return Response.json({ reply: '계획', tasks: [task] })
@@ -982,6 +983,7 @@ test('작업 제목을 카드에 표시하고 자동 맡기기와 대화 복원�
   await useChat.persist.rehydrate()
   openChat(reply)
   expect(await screen.findByRole('heading', { name: task.title })).toBeVisible()
+  expect(currentChat().messages[1].cards[0].branch).toBe(task.branch)
 })
 
 test('자동 맡기기 실패 후 다시 맡기고 복원해도 중복 실행하지 않는다', async () => {
@@ -1259,7 +1261,7 @@ test('사용량 응답을 기다리는 동안 새로고침을 비활성화한다
 test('순서가 있는 카드는 모두 실행과 재시도에 선행 관계를 보내고 보고 전에 승인한다', async () => {
   updateConversation(currentChat().id, { repo: '/work/sample', auto: false })
   const tasks = [
-    { id: 'one', task: '먼저', depends_on: [] },
+    { id: 'one', task: '먼저', branch: 'docs/readme', depends_on: [] },
     { id: 'two', task: '다음', depends_on: ['one'] },
   ]
   const plans = vi.fn()
@@ -1396,9 +1398,11 @@ test('이전 폴더의 조회가 늦게 끝나도 새 폴더의 설정을 유지
 test.each([true, false])('미설정 거절 후 직접 다시 맡긴다 (자동 %s)', async (auto) => {
   updateConversation(currentChat().id, { repo: unsetTests.repo, auto })
   const sent = vi.fn()
-  const user = openChat(async (path) => {
+  const user = openChat(async (path, init) => {
     if (path === '/api/chat')
-      return Response.json({ reply: '계획', tasks: [{ id: 'fix', task: '수정' }] })
+      return Response.json({ reply: '계획', tasks: [{ id: 'fix', task: '수정', branch: 'fix/login_timeout' }] })
+    const body = JSON.parse(String(init.body))
+    expect(auto ? body.tasks[0].branch : body.branch).toBe('fix/login_timeout')
     sent(path)
     if (sent.mock.calls.length === 1)
       return Response.json({ error: { message: '테스트 명령을 먼저 정해 주세요.' } }, { status: 409 })

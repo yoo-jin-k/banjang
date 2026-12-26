@@ -16,7 +16,14 @@ from uuid import uuid4
 from . import billing
 from .adapters import claude, codex
 from .adapters.base import AgentResult, AgentStatus
-from .git import GitError, Worktree, create_worktree, git, remove_worktree
+from .git import (
+    GitError,
+    Worktree,
+    create_worktree,
+    git,
+    matches_worktree,
+    remove_worktree,
+)
 from .orchestrator import Orchestrator, ReviewResult, Steps
 from .replay import RunSnapshot, replay
 from .retry import tail
@@ -26,7 +33,6 @@ from .store import EventStore
 from .tools import with_search_path
 from .workflow import Workflow
 
-RUN_PREFIX = "banjang/run-"
 _worktree_locks: dict[Path, Lock] = {}
 _registry_lock = Lock()
 
@@ -360,7 +366,7 @@ class WorkflowRun:
                 repo,
                 workflow.base,
                 name=uuid4().hex,
-                prefix=RUN_PREFIX,
+                branch=workflow.branch or f"feature/task_{uuid4().hex[:8]}",
             )
         try:
             data = {
@@ -407,7 +413,7 @@ class WorkflowRun:
             (e["payload"] for e in events if e["type"] == "worktree_created"),
             None,
         )
-        if not data or not data["branch"].startswith(RUN_PREFIX):
+        if not data or not data.get("workflow"):
             raise ValueError("순서표 실행 기록이 없습니다.")
         workflow = Workflow.model_validate(data["workflow"])
         wt = Worktree(Path(run["repo"]), Path(data["path"]), data["branch"])
@@ -437,16 +443,8 @@ class WorkflowRun:
         return None
 
     def _matches_worktree(self) -> bool:
-        wt = self.worktree
         try:
-            entries = git(wt.repo, "worktree", "list", "--porcelain", "-z").split(
-                "\0\0"
-            )
-            return any(
-                entry.startswith(f"worktree {wt.path.resolve()}\0")
-                and f"branch refs/heads/{wt.branch}" in entry.split("\0")
-                for entry in entries
-            )
+            return matches_worktree(self.worktree)
         except GitError:
             return False
 

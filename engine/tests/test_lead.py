@@ -29,12 +29,49 @@ def test_parse(wrapper):
 def test_invalid_title_keeps_task(title):
     data = {"reply": "제안", "tasks": [dict(TASK, title=title)]}
     result = parse_lead_reply(json.dumps(data))
-    assert result.tasks[0].model_dump() == dict(TASK, title=None)
+    assert result.tasks[0].model_dump() == dict(TASK, title=None, branch=None)
 
 
 def test_task_title():
-    data = {"reply": "제안", "tasks": [dict(TASK, title="가" * 60)]}
+    data = {"reply": "제안", "tasks": [dict(TASK, title="가" * 60, branch=None)]}
     assert parse_lead_reply(json.dumps(data)).model_dump() == data
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        42,
+        [],
+        "feature/1bad",
+        "feature/a__b",
+        "feature/a_",
+        "feature/a/b",
+        "feature/" + "a" * 41,
+        "fix/Login",
+        "docs/readme\n",
+        "test/readme",
+        "docs/claude",
+        "fix/codex_login",
+        "feature/use-gpt-api",
+        "refactor/openai",
+        "docs/use_anthropic",
+    ],
+)
+def test_invalid_branch_keeps_task(branch):
+    data = {"reply": "제안", "tasks": [dict(TASK, branch=branch)]}
+    result = parse_lead_reply(json.dumps(data))
+    assert result.tasks[0].model_dump() == dict(TASK, title=None, branch=None)
+
+
+@pytest.mark.parametrize(
+    "branch",
+    ["feature/file-viewer", "fix/login_timeout", "refactor/chat_screen", "docs/readme"],
+)
+def test_branch(branch):
+    data = {"reply": "제안", "tasks": [dict(TASK, branch=branch)]}
+    assert parse_lead_reply(json.dumps(data)).tasks[0].branch == branch.replace(
+        "-", "_"
+    )
 
 
 def test_worker_command_instructions(tmp_path):

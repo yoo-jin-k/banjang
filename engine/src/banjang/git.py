@@ -1,3 +1,4 @@
+import os
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
@@ -27,7 +28,11 @@ class Worktree:
 
 
 def git(repo: Path, *args: str) -> str:
-    result = run_command(["git", *args], repo)
+    env = None
+    if args[:2] == ("worktree", "add"):
+        # 오류 문구로 브랜치 이름 충돌을 구분하므로 메시지 언어를 고정합니다.
+        env = {**os.environ, "LC_ALL": "C"}
+    result = run_command(["git", *args], repo, env=env)
     if not result.ok:
         raise GitError(result)
     return result.stdout
@@ -40,33 +45,82 @@ def snapshot(repo: Path) -> tuple[str, str]:
     return head, status
 
 
+def _branches(repo: Path) -> set[str]:
+    refs = git(repo, "for-each-ref", "--format=%(refname:strip=2)", "refs/heads/")
+    return {ref.casefold() for ref in refs.splitlines()}
+
+
+def _candidate(branch: str, refs: set[str]) -> str:
+    root = branch.partition("/")[0]
+    if root in refs or any(ref.startswith(branch + "/") for ref in refs):
+        branch = branch.replace("/", "_")
+    for number in range(1, 1001):
+        name = branch if number == 1 else f"{branch}_{number}"
+        if name not in refs and not any(ref.startswith(name + "/") for ref in refs):
+            return name
+    raise RuntimeError("사용 가능한 작업 브랜치 이름을 찾지 못했습니다.")
+
+
 def create_worktree(
-    repo: Path, base: str = "HEAD", name: str | None = None, prefix: str = BRANCH_PREFIX
+    repo: Path,
+    base: str = "HEAD",
+    name: str | None = None,
+    prefix: str = BRANCH_PREFIX,
+    *,
+    branch: str | None = None,
 ) -> Worktree:
-    # 이름에 시각을 넣어 같은 저장소에서 여러 작업이 동시에 돌아도 겹치지 않게 합니다.
     name = name or datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    branch = f"{prefix}{name}"
     # 저장소 안이 아니라 시스템 임시 폴더에 만들어 원본 폴더에 파일이 생기지 않게 합니다.
     path = Path(tempfile.mkdtemp(prefix="banjang-wt-")) / name
     try:
-        git(repo, "worktree", "add", "-b", branch, str(path), base)
-    except GitError:
-        if not any(path.parent.iterdir()):
+        target = _candidate(branch, _branches(repo)) if branch else f"{prefix}{name}"
+        remaining = 10
+        while remaining:
+            remaining -= 1
+            wt = Worktree(repo, path, target)
+            try:
+                git(repo, "worktree", "add", "-b", target, str(path), base)
+            except GitError as exc:
+                if path.exists():
+                    remove_worktree(wt)
+                    raise
+                # 체크아웃 실패로 새 브랜치만 남을 수도 있어 생성 충돌만 재시도합니다.
+                reason = exc.result.stderr
+                collision = (
+                    "already exists" in reason
+                    or f"cannot lock ref 'refs/heads/{target}'" in reason
+                )
+                if not branch or not collision or exc.result.error or not remaining:
+                    raise
+                next_target = _candidate(branch, _branches(repo))
+                if next_target == target:
+                    raise
+                target = next_target
+                continue
+            return wt
+    finally:
+        if path.parent.exists() and not any(path.parent.iterdir()):
             path.parent.rmdir()
-        raise
-    return Worktree(repo, path, branch)
+
+
+def matches_worktree(wt: Worktree) -> bool:
+    if not (wt.path / ".git").is_file() or wt.path.is_symlink():
+        return False
+    entries = git(wt.repo, "worktree", "list", "--porcelain", "-z").split("\0\0")
+    return any(
+        entry.startswith(f"worktree {wt.path.resolve()}\0")
+        and f"branch refs/heads/{wt.branch}" in entry.split("\0")
+        for entry in entries
+    )
 
 
 def remove_worktree(wt: Worktree) -> None:
+    # 폴더가 사라진 뒤 같은 이름으로 만든 사용자 브랜치는 삭제하지 않습니다.
+    if not matches_worktree(wt):
+        return
     # 작업 중 남은 미커밋 변경도 제거하기 위해 --force를 사용합니다.
-    # 브랜치는 Worktree를 지운 뒤에만 삭제할 수 있습니다.
-    # 다른 실행의 작업 트리까지 정리하지 않도록 등록된 대상만 제거합니다.
-    paths = git(wt.repo, "worktree", "list", "--porcelain", "-z").split("\0")
-    if f"worktree {wt.path.resolve()}" in paths:
-        git(wt.repo, "worktree", "remove", "--force", str(wt.path))
-    if git(wt.repo, "branch", "--list", wt.branch).strip():
-        git(wt.repo, "branch", "-D", wt.branch)
-    # mkdtemp로 만든 상위 폴더도 비었으면 지웁니다.
+    git(wt.repo, "worktree", "remove", "--force", str(wt.path))
+    git(wt.repo, "branch", "-D", "--", wt.branch)
     parent = wt.path.parent
     if parent.exists() and not any(parent.iterdir()):
         parent.rmdir()

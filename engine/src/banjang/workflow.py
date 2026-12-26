@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -30,6 +31,26 @@ TitleText = Annotated[
     str, StringConstraints(min_length=1, max_length=60, pattern=r"^[^\r\n]+$")
 ]
 TaskTitle = Annotated[TitleText | None, BeforeValidator(normalize_title)]
+
+
+BRANCH_PATTERN = r"^(feature|fix|refactor|docs)/[a-z][a-z0-9]*(_[a-z0-9]+)*$"
+RESERVED_WORDS = {"claude", "codex", "gpt", "openai", "anthropic"}
+
+
+def normalize_branch(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    branch = value.replace("-", "_")
+    if not re.fullmatch(BRANCH_PATTERN, branch):
+        return None
+    name = branch.split("/")[1]
+    if len(name) > 40 or RESERVED_WORDS.intersection(name.split("_")):
+        return None
+    return branch
+
+
+BranchText = Annotated[str, StringConstraints(pattern=BRANCH_PATTERN)]
+TaskBranch = Annotated[BranchText | None, BeforeValidator(normalize_branch)]
 
 
 class Settings(BaseModel):
@@ -74,6 +95,7 @@ class Workflow(Settings):
     base: Text = Field(default="HEAD", pattern="^[^-]")
     task: Text
     title: TaskTitle = None
+    branch: TaskBranch = None
     billing: BillingMode = BillingMode.SUBSCRIPTION
     agent: Agent = Agent()
     tests: Tests | None = Tests()

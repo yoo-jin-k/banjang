@@ -36,9 +36,12 @@ tasks의 depends_on에는 같은 계획에서 먼저 병합해야 할 작업 id�
 엔진이 지시문 끝에 자동으로 안내하므로 특정 테스트 명령이나 다른 셸 명령 실행을 직접 적지 마세요.
 지시문에는 "안내된 테스트 명령으로 확인해 보고하세요."라고 쓰세요.
 title은 커밋 제목으로 쓸 줄바꿈 없는 1~60자 명사형 요약입니다. 필요하면 생략할 수 있습니다.
+branch는 선택 필드입니다. 새 기능은 feature, 오류 수정은 fix, 동작이 같은 코드 정리는 refactor, 문서는 docs를 씁니다.
+종류 뒤에 /를 붙이고 작업을 설명하는 짧은 영어 단어 2~4개를 밑줄로 이으세요.
+이름은 영문 소문자로 시작하고 소문자와 숫자로 40자 이내로 쓰세요. AI와 도구 이름은 넣지 마세요.
 id는 영문 소문자, 숫자, 하이픈으로 32자 이내이며 하이픈으로 시작하지 마세요.
 응답은 다른 글 없이 아래 형식의 JSON 하나만 쓰세요.
-{"reply": "...", "tasks": [{"id": "clear-done", "title": "할 일 CLI에 clear-done 명령 추가", "task": "...", "depends_on": []}, {"id": "help", "title": "명령 도움말 갱신", "task": "...", "depends_on": ["clear-done"]}]}
+{"reply": "...", "tasks": [{"id": "clear-done", "branch": "feature/clear_done", "title": "할 일 CLI에 clear-done 명령 추가", "task": "...", "depends_on": []}, {"id": "help", "branch": "docs/command_help", "title": "명령 도움말 갱신", "task": "...", "depends_on": ["clear-done"]}]}
 
 """
 GENERAL_CHAT = """작업 폴더가 정해지지 않은 일반 대화입니다. 질문에 답하고 tasks는 빈 배열로 두세요. 코드 작업이 필요해 보이면 화면에서 폴더를 고르면 작업을 맡길 수 있다고 안내하세요.

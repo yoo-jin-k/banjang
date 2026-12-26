@@ -320,7 +320,7 @@ def test_chat(client, chat_body, monkeypatch):
     workspace = Path(chat_body["repo"]).resolve() / "chats" / chat_body["chat_id"]
     assert client.post("/api/chat", json=chat_body).json() == {
         **data,
-        "tasks": [dict(data["tasks"][0], title=None, depends_on=[])],
+        "tasks": [dict(data["tasks"][0], title=None, branch=None, depends_on=[])],
         "context": {"used": 42, "window": 100, "source": "reported"},
         "files": [],
         "workspace": str(workspace),
@@ -412,11 +412,14 @@ def test_start_task(client, db, flow, override):
     body = {"workflow_path": str(flow)}
     if override:
         body["task"] = override
+        body["branch"] = "fix/login-timeout"
     key = client.post("/api/runs", json=body).json()["id"]
     expected = override or load_workflow(flow).task
     assert db.run(key)["task"] == expected
     event = next(e for e in db.events(key) if e["type"] == "workflow_loaded")
     assert event["payload"]["workflow"]["task"] == expected
+    branch = "fix/login_timeout" if override else None
+    assert event["payload"]["workflow"]["branch"] == branch
     for task in ("  ", "a" * 4001):
         assert client.post("/api/runs", json=dict(body, task=task)).status_code == 422
 

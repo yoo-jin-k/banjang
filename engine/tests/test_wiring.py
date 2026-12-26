@@ -1,3 +1,4 @@
+import re
 import shutil
 import sys
 from contextlib import closing
@@ -47,7 +48,7 @@ def job(tmp_path, flow):
 def test_approval(job):
     wt = job.worktree
     assert job.execute().state is RunState.AWAITING_APPROVAL
-    assert wt.branch.startswith("banjang/run-")
+    assert re.fullmatch(r"feature/task_[0-9a-f]{8}", wt.branch)
     assert (wt.repo / "a").read_text() == "old\n"
     assert "+added" in job.diff()
     assert git(wt.path, "diff", "--cached") == ""
@@ -65,11 +66,14 @@ def test_approval(job):
 def test_approval_uses_title(tmp_path, flow):
     workflow = load_workflow(flow)
     workflow.title = "입력 검증 추가"
+    workflow.branch = "feature/input_check"
     with closing(EventStore(tmp_path / "db")) as store:
         job = WorkflowRun.start(store, workflow)
+        assert job.worktree.branch == workflow.branch
         assert job.execute().state is RunState.AWAITING_APPROVAL
         resumed = WorkflowRun.open(store, job.run_id)
         assert resumed.execute("approve").state is RunState.SUCCEEDED
+        assert not git(workflow.repo, "branch", "--list", workflow.branch)
         assert git(workflow.repo, "log", "-1", "--format=%s").strip() == workflow.title
 
 
@@ -145,7 +149,33 @@ def test_missing_worktree(job):
     job.execute()
     shutil.rmtree(job.worktree.path)
     assert job.execute().state is RunState.FAILED
-    assert not git(job.worktree.repo, "branch", "--list", job.worktree.branch)
+    assert git(job.worktree.repo, "branch", "--list", job.worktree.branch)
+
+
+def test_recreated_user_branch_survives(job):
+    wt = job.worktree
+    git(wt.repo, "worktree", "remove", str(wt.path))
+    git(wt.repo, "branch", "-D", wt.branch)
+    git(wt.repo, "branch", wt.branch)
+    head = git(wt.repo, "rev-parse", wt.branch)
+    assert job.execute().state is RunState.FAILED
+    assert git(wt.repo, "rev-parse", wt.branch) == head
+
+
+def test_old_run_name(job):
+    data = job.workflow.model_dump(mode="json")
+    del data["branch"]
+    branch = "banjang/run-1234"
+    git(job.worktree.path, "branch", "-m", branch)
+    job.worktree.branch = branch
+    key = job.store.start_run(
+        job.workflow.task,
+        job.workflow.repo,
+        worktree={"workflow": data, "branch": branch, "path": str(job.worktree.path)},
+    )
+    previous = WorkflowRun.open(job.store, key)
+    assert previous.worktree == job.worktree
+    assert previous.failure() is None
 
 
 @pytest.mark.parametrize("waiting", [False, True])

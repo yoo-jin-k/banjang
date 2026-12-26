@@ -1,4 +1,4 @@
-export type ProposedTask = { id: string; depends_on?: string[]; task: string; title?: string | null }
+export type ProposedTask = { id: string; depends_on?: string[]; task: string; title?: string | null; branch?: string | null }
 
 export interface Connection {
   port: number

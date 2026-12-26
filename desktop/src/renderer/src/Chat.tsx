@@ -159,7 +159,7 @@ function useDispatch(api: Api, chatId: string) {
       return api.startPlan({
         ...(current.path ? { workflow_path: current.path } : {}),
         repo: current.repo,
-        tasks: cards.map(({ id, task, title, agent, depends_on }) => ({ id, task, title, agent, depends_on })),
+        tasks: cards.map(({ id, task, title, branch, agent, depends_on }) => ({ id, task, title, branch, agent, depends_on })),
       })
     },
     onError: (error, { index }) => {
@@ -207,7 +207,7 @@ function useDispatch(api: Api, chatId: string) {
       const current = conversation(chatId)
       if (!current || current.messages.length !== turns.length) return
       if (files?.length) void cache.invalidateQueries({ queryKey: ['svg', chatId] })
-      const cards = tasks.map(({ id, task, title, depends_on }) => ({ id, task, title, depends_on, agent: current.worker }))
+      const cards = tasks.map(({ id, task, title, branch, depends_on }) => ({ id, task, title, branch, depends_on, agent: current.worker }))
       const index = current.messages.length
       updateConversation(chatId, {
         context,
@@ -399,7 +399,7 @@ export function Chat({
   const start = useMutation({
     mutationKey: ['chat', chatId, 'run'],
     mutationFn: ({ card }: { card: Card; index: number }) =>
-      api.start(path, card.agent, card.task, repo, card.title),
+      api.start(path, card.agent, card.task, repo, card.title, card.branch),
     onError: (error, { card, index }) => {
       updateCard(chatId, index, card.id, { dispatchError: error.message })
     },

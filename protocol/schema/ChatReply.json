@@ -84,6 +84,19 @@
           "default": null,
           "title": "Title"
         },
+        "branch": {
+          "anyOf": [
+            {
+              "pattern": "^(feature|fix|refactor|docs)/[a-z][a-z0-9]*(_[a-z0-9]+)*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Branch"
+        },
         "task": {
           "maxLength": 4000,
           "pattern": "\\S",
