@@ -9,6 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from .tools import find_tool, with_search_path
+
 
 class BillingMode(str, Enum):
     SUBSCRIPTION = "subscription"
@@ -41,7 +43,8 @@ def agent_env(mode: BillingMode = BillingMode.SUBSCRIPTION) -> dict[str, str]:
         "CLAUDE_EFFORT",
     )
     env = os.environ if mode is BillingMode.API_KEY else subscription_env(os.environ)
-    return {k: v for k, v in env.items() if not k.startswith(blocked)}
+    filtered = {k: v for k, v in env.items() if not k.startswith(blocked)}
+    return with_search_path(filtered)
 
 
 AgentName = Literal["claude", "codex"]
@@ -64,6 +67,7 @@ class AuthCheck(BaseModel):
     agent: AgentName
     method: Method
     detail: str
+    path: str | None = None
 
 
 class Status(BaseModel):
@@ -102,11 +106,17 @@ def parse_status(agent: AgentName, stdout: str, stderr: str, code: int) -> Metho
 
 
 def check_auth(agent: AgentName, cwd: Path | None = None) -> AuthCheck:
+    env = agent_env()
+    path = find_tool(agent, env)
+    if path is None:
+        return AuthCheck(
+            agent=agent, method="not_installed", detail=DETAILS["not_installed"]
+        )
     try:
         result = run_status(
-            COMMANDS[agent],
+            [path, *COMMANDS[agent][1:]],
             cwd=cwd,
-            env=agent_env(),
+            env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -118,7 +128,7 @@ def check_auth(agent: AgentName, cwd: Path | None = None) -> AuthCheck:
         method = "not_installed" if cwd is None or cwd.is_dir() else "unknown"
     except (OSError, subprocess.SubprocessError, UnicodeError):
         method = "unknown"
-    return AuthCheck(agent=agent, method=method, detail=DETAILS[method])
+    return AuthCheck(agent=agent, method=method, detail=DETAILS[method], path=path)
 
 
 def status() -> Status:

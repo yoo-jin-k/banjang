@@ -2,7 +2,6 @@
 name = "banjang"
 version = "0.1.0"
 description = "Banjang orchestration engine"
-readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.168.3",

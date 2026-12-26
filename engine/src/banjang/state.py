@@ -28,7 +28,9 @@ TRANSITIONS: dict[RunState, frozenset[RunState]] = {
     RunState.AWAITING_APPROVAL: frozenset(
         {RunState.MERGING, RunState.REJECTED, RunState.FAILED}
     ),
-    RunState.MERGING: frozenset({RunState.SUCCEEDED, RunState.FAILED}),
+    RunState.MERGING: frozenset(
+        {RunState.SUCCEEDED, RunState.AWAITING_APPROVAL, RunState.FAILED}
+    ),
     RunState.SUCCEEDED: frozenset(),
     RunState.FAILED: frozenset(),
     RunState.USAGE_LIMITED: frozenset(),

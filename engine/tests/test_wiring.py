@@ -1,14 +1,32 @@
 import shutil
+import sys
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from banjang.git import git
+from banjang.git import GitError, git
 from banjang.state import RunState
 from banjang.store import EventStore
-from banjang.wiring import WorkflowRun, build_steps, parse_review
+from banjang.wiring import WorkflowRun, build_steps, commit_title, parse_review
 from banjang.workflow import load_workflow
+
+
+@pytest.mark.parametrize(
+    ("task", "expected"),
+    [
+        (" \n\t 뺄셈 추가  \r\n두 번째 줄", "뺄셈 추가"),
+        ("가" * 73, "가" * 72),
+        ("명령을 추가해 주세요.\n다음", "명령을 추가"),
+        ("명령을 추가해주세요", "명령을 추가"),
+        ("파일을 열어 주세요.", "파일을 열어 주세요"),
+        ("문서 갱신.", "문서 갱신"),
+        ("", "demo"),
+        (" \n\t ", "demo"),
+    ],
+)
+def test_commit_title(task, expected):
+    assert commit_title(task, "demo") == expected
 
 
 @pytest.fixture
@@ -36,6 +54,7 @@ def test_approval(job):
     resumed = WorkflowRun.open(job.store, job.run_id)
     assert resumed.worktree == wt
     assert resumed.execute("approve").state is RunState.SUCCEEDED
+    assert git(wt.repo, "log", "-1", "--format=%s").strip() == "수정"
     assert (wt.repo / "a").read_text() == "new\n"
     assert not wt.path.exists()
     assert not git(wt.repo, "branch", "--list", wt.branch)
@@ -43,13 +62,74 @@ def test_approval(job):
     assert job.execute().state is RunState.SUCCEEDED
 
 
+def test_approval_uses_title(tmp_path, flow):
+    workflow = load_workflow(flow)
+    workflow.title = "입력 검증 추가"
+    with closing(EventStore(tmp_path / "db")) as store:
+        job = WorkflowRun.start(store, workflow)
+        assert job.execute().state is RunState.AWAITING_APPROVAL
+        resumed = WorkflowRun.open(store, job.run_id)
+        assert resumed.execute("approve").state is RunState.SUCCEEDED
+        assert git(workflow.repo, "log", "-1", "--format=%s").strip() == workflow.title
+
+
 def test_dirty_original(job):
     job.execute()
     original = job.worktree.repo / "a"
     original.write_text("사용자 변경")
-    assert job.execute("approve").state is RunState.FAILED
+    assert job.execute("approve").state is RunState.AWAITING_APPROVAL
     assert original.read_text() == "사용자 변경"
+    assert job.store.run(job.run_id)["finished_at"] is None
+    resumed = WorkflowRun.open(job.store, job.run_id)
+    assert resumed.execute().state is RunState.AWAITING_APPROVAL
+    assert "+added" in resumed.diff()
+    original.write_text("old\n")
+    assert resumed.execute("approve").state is RunState.SUCCEEDED
+    assert original.read_text() == "new\n"
     assert not job.worktree.path.exists()
+    assert not git(job.worktree.repo, "branch", "--list", job.worktree.branch)
+
+
+def test_reject_after_merge_failure(job):
+    job.execute()
+    wt = job.worktree
+    (wt.repo / "a").write_text("보존")
+    assert job.execute("approve").state is RunState.AWAITING_APPROVAL
+    assert job.execute("reject", "보류").state is RunState.REJECTED
+    assert not wt.path.exists()
+    assert not git(wt.repo, "branch", "--list", wt.branch)
+    assert (wt.repo / "a").read_text() == "보존"
+
+
+@pytest.mark.parametrize("applied", [True, False])
+def test_resume_interrupted_merge(job, applied):
+    job.execute()
+    wt = job.worktree
+    job.store.append(
+        job.run_id,
+        "state_changed",
+        {"from": "awaiting_approval", "to": "merging", "reason": "승인"},
+    )
+    job.store.append(job.run_id, "step_started", {"step": "merging", "attempt": 1})
+    if applied:
+        job.workflow.tests.command = [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; Path('output').touch()",
+        ]
+        assert build_steps(job.workflow, wt).merge().ok
+    else:
+        (wt.repo / "a").write_text("변경")
+    before = git(wt.repo, "rev-parse", "HEAD")
+    resumed = WorkflowRun.open(job.store, job.run_id)
+    expected = RunState.SUCCEEDED if applied else RunState.AWAITING_APPROVAL
+    assert resumed.execute().state is expected
+    assert git(wt.repo, "rev-parse", "HEAD") == before
+    assert not (wt.repo / "output").exists()
+    assert wt.path.exists() is not applied
+    if not applied:
+        assert "+added" in resumed.diff()
+        assert job.store.run(job.run_id)["finished_at"] is None
 
 
 def test_merge_again(job):
@@ -92,10 +172,49 @@ def test_merge_conflict_preserves_original(job):
     (repo / "a").write_text("원본에서 수정")
     git(repo, "commit", "-am", "local")
     before = git(repo, "rev-parse", "HEAD")
-    assert job.execute("approve").state is RunState.FAILED
+    branch = git(repo, "branch", "--show-current")
+    diff = job.diff()
+    assert job.execute("approve").state is RunState.AWAITING_APPROVAL
+    change = job.store.events(job.run_id)[-1]["payload"]
+    assert change["reason"] == "병합 충돌: a"
+    assert job.store.run(job.run_id)["finished_at"] is None
+    assert git(repo, "branch", "--show-current") == branch
     assert git(repo, "rev-parse", "HEAD") == before
     assert (repo / "a").read_text() == "원본에서 수정"
     assert not git(repo, "status", "--porcelain")
+    wt = job.worktree
+    assert wt.path.exists() and git(repo, "branch", "--list", wt.branch)
+    resumed = WorkflowRun.open(job.store, job.run_id)
+    assert not git(wt.path, "status", "--porcelain")
+    assert not git(wt.path, "ls-files", "-u")
+    assert resumed.diff() == diff
+    assert "+added" in diff and "+new" in diff
+    (wt.path / "c").write_text("extra")
+    git(wt.path, "add", "c")
+    staged = git(wt.path, "diff", "--cached")
+    (wt.path / "c").write_text("updated")
+    assert "+updated" in resumed.diff()
+    assert git(wt.path, "diff", "--cached") == staged
+    git(wt.path, "commit", "-am", "extra")
+    head = git(wt.path, "rev-parse", "HEAD")
+    with pytest.raises(GitError):
+        git(wt.path, "merge", "--no-edit", before.strip())
+    unmerged = git(wt.path, "ls-files", "-u")
+    assert unmerged
+    assert resumed.execute("approve").state is RunState.AWAITING_APPROVAL
+    reason = job.store.events(job.run_id)[-1]["payload"]["reason"]
+    assert "해결되지 않은 병합 충돌: a" in reason
+    assert git(wt.path, "ls-files", "-u") == unmerged
+    assert git(wt.path, "rev-parse", "HEAD") == head
+    (wt.path / "a").write_text("new\n")
+    git(wt.path, "add", "a")
+    git(wt.path, "commit", "-m", "resolve")
+    assert "+new" in resumed.diff()
+    assert resumed.execute("approve").state is RunState.SUCCEEDED
+    assert (repo / "a").read_text() == "new\n"
+    assert (repo / "b").read_text() == "added\n"
+    assert not wt.path.exists()
+    assert not git(repo, "branch", "--list", wt.branch)
 
 
 def test_timeout_after_implementation(job, monkeypatch):
@@ -140,3 +259,276 @@ def test_next_day_decision(job, monkeypatch, action):
     expected = RunState.REJECTED if action == "reject" else RunState.SUCCEEDED
     assert resumed.execute(action, "보류").state is expected
     assert not resumed.worktree.path.exists()
+
+
+def test_combined_failure_and_retry(job):
+    from banjang.git import remove_worktree
+
+    job.workflow.tests.command = [
+        sys.executable,
+        "-c",
+        (
+            "from pathlib import Path; "
+            "assert not (Path('left').exists() and Path('right').exists()), 'incompatible'"
+        ),
+    ]
+    other = WorkflowRun.start(job.store, job.workflow)
+    repo = job.worktree.repo
+    try:
+        for run, name in [(job, "left"), (other, "right")]:
+            (run.worktree.path / name).touch()
+            assert run.execute().state is RunState.AWAITING_APPROVAL
+        assert job.execute("approve").state is RunState.SUCCEEDED
+        before = git(repo, "rev-parse", "HEAD")
+        assert other.execute("approve").state is RunState.AWAITING_APPROVAL
+        reason = job.store.events(other.run_id)[-1]["payload"]["reason"]
+        assert reason.startswith("병합 전 테스트 실패") and "incompatible" in reason
+        assert git(repo, "rev-parse", "HEAD") == before
+        assert (repo / "left").exists() and not (repo / "right").exists()
+        assert not git(repo, "status", "--porcelain")
+        path = other.worktree.path
+        assert (path / "left").exists() and (path / "right").exists()
+        assert git(path, "rev-parse", "HEAD^2") == before
+        (path / "right").rename(path / "compatible")
+        assert other.execute("approve").state is RunState.SUCCEEDED
+        assert (repo / "compatible").exists()
+        assert (repo / "left").exists()
+    finally:
+        if other.worktree.path.exists():
+            remove_worktree(other.worktree)
+
+
+def test_merge_tests_exact_commit(job, tmp_path):
+    job.execute()
+    repo = job.worktree.repo
+    (repo / "upstream").touch()
+    git(repo, "add", "upstream")
+    git(repo, "commit", "-m", "upstream")
+    record = tmp_path / "tested"
+    job.workflow.tests.command = [
+        sys.executable,
+        "-c",
+        (
+            "import subprocess, sys; from pathlib import Path; "
+            "assert Path('upstream').exists() and Path('b').exists(); "
+            "Path(sys.argv[1]).write_bytes(subprocess.check_output(['git','rev-parse','HEAD'])); "
+            "Path('output').touch(); Path('a').write_text('generated')"
+        ),
+        str(record),
+    ]
+    assert job.execute("approve").state is RunState.SUCCEEDED
+    assert git(repo, "rev-parse", "HEAD") == record.read_text()
+    assert "수정" in git(repo, "log", "-1", "--format=%s")
+    assert (repo / "a").read_text() == "new\n"
+    assert not (repo / "output").exists()
+    assert not git(repo, "status", "--porcelain")
+    assert any(
+        "테스트 통과 후 병합" in e["payload"].get("reason", "")
+        for e in job.store.events(job.run_id)
+    )
+
+
+@pytest.mark.parametrize("error", ["시간 초과", "실행 불가"])
+def test_merge_test_error(job, error):
+    job.execute()
+    wt = job.worktree
+    before = git(wt.repo, "rev-parse", "HEAD")
+    job.workflow.tests.timeout_seconds = 1
+    job.workflow.tests.command = (
+        [sys.executable, "-c", "import threading; threading.Event().wait()"]
+        if error == "시간 초과"
+        else [str(wt.path / "missing-command")]
+    )
+    assert job.execute("approve").state is RunState.AWAITING_APPROVAL
+    reason = job.store.events(job.run_id)[-1]["payload"]["reason"]
+    assert reason.startswith("병합 전 테스트 실패") and error in reason
+    assert git(wt.repo, "rev-parse", "HEAD") == before
+    assert (wt.path / "b").exists() and not (wt.repo / "b").exists()
+
+
+@pytest.mark.parametrize("change", ["commit", "dirty", "branch"])
+def test_original_changed_during_tests(job, change):
+    job.execute()
+    repo = job.worktree.repo
+    before = git(repo, "rev-parse", "HEAD")
+    job.workflow.tests.command = [
+        sys.executable,
+        "-c",
+        """import sys, subprocess
+from pathlib import Path
+repo, change = sys.argv[1:]
+def git(*args):
+    subprocess.run(["git", *args], cwd=repo, check=True)
+if change == "branch":
+    git("switch", "-c", "other")
+else:
+    (Path(repo) / "external").touch()
+    if change == "commit":
+        git("add", "external")
+        git("commit", "-m", "external")
+""",
+        str(repo),
+        change,
+    ]
+    assert job.execute("approve").state is RunState.AWAITING_APPROVAL
+    assert "다시 승인" in job.store.events(job.run_id)[-1]["payload"]["reason"]
+    assert not (repo / "b").exists()
+    assert (repo / "a").read_text() == "old\n"
+    if change == "commit":
+        assert git(repo, "log", "-1", "--format=%s").strip() == "external"
+    else:
+        assert git(repo, "rev-parse", "HEAD") == before
+        if change == "branch":
+            assert git(repo, "branch", "--show-current").strip() == "other"
+        else:
+            assert (repo / "external").exists()
+
+
+def test_retry_does_not_commit_failed_test_output(job):
+    job.execute()
+    wt = job.worktree
+    job.workflow.tests.command = [
+        sys.executable,
+        "-c",
+        (
+            "from pathlib import Path; Path('output').touch(); "
+            "print('x' * 4000 + 'end'); raise SystemExit(1)"
+        ),
+    ]
+    assert job.execute("approve").state is RunState.AWAITING_APPROVAL
+    reason = job.store.events(job.run_id)[-1]["payload"]["reason"]
+    assert reason.startswith("병합 전 테스트 실패") and reason.endswith("end")
+    assert "앞부분 생략" in reason
+    resumed = WorkflowRun.open(job.store, job.run_id)
+    assert resumed.execute("approve").state is RunState.AWAITING_APPROVAL
+    assert (wt.path / "output").exists()
+    assert not git(wt.path, "ls-files", "output")
+    (wt.path / "output").unlink()
+    assert resumed.execute("approve").state is RunState.SUCCEEDED
+    assert not (wt.repo / "output").exists()
+
+
+def reasons(job):
+    return [
+        event["payload"]["reason"]
+        for event in job.store.events(job.run_id)
+        if event["type"] == "state_changed"
+    ]
+
+
+@pytest.mark.parametrize("failure", ["setup", "test"])
+def test_prepare_and_retry(job, tmp_path, monkeypatch, failure):
+    import shlex
+
+    from banjang.adapters import claude
+
+    history = tmp_path / "history"
+    prompts = []
+    original = claude.run_agent
+
+    def agent(prompt, cwd, **options):
+        prompts.append(prompt)
+        assert "준비 명령은 반장이" in prompt
+        assert len(options["allowed_commands"]) == 1
+        assert shlex.split(options["allowed_commands"][0]) == job.workflow.tests.command
+        with history.open("a") as log:
+            log.write("agent\n")
+        return original(prompt, cwd, **options)
+
+    def command(name, attempt):
+        return [
+            sys.executable,
+            "-c",
+            (
+                f"from pathlib import Path; p = Path({str(history)!r}); "
+                f"p.open('a').write('{name}\\n'); "
+                f"exit(int({name == failure} and p.read_text().count('{name}') == {attempt}))"
+            ),
+        ]
+
+    monkeypatch.setattr(claude, "run_agent", agent)
+    job.workflow.review.kind = "none"
+    job.workflow.tests.setup = command("setup", 2)
+    job.workflow.tests.command = command("test", 1)
+    assert job.execute().state is RunState.AWAITING_APPROVAL
+    assert len(prompts) == 2
+    assert "테스트가 실패" in prompts[1]
+    if failure == "setup":
+        assert "준비 명령 실패" in prompts[1]
+    assert job.execute("approve").state is RunState.SUCCEEDED
+    expected = ["setup", "agent", "setup"]
+    if failure == "test":
+        expected.append("test")
+    expected.extend(["agent", "setup", "test", "setup", "test"])
+    assert history.read_text().splitlines() == expected
+
+
+@pytest.mark.parametrize(
+    ("script", "reason"),
+    [
+        ("exit(1)", "종료 코드 1"),
+        ("open('generated', 'w').close()", ".gitignore"),
+        ("open('a', 'w').close()", ".gitignore"),
+    ],
+)
+def test_prepare_blocks_agent(job, monkeypatch, script, reason):
+    from banjang.adapters import claude
+
+    monkeypatch.setattr(claude, "run_agent", lambda *a, **kw: pytest.fail("AI 호출"))
+    job.workflow.tests.setup = [sys.executable, "-c", script]
+    assert job.execute().state is RunState.FAILED
+    assert reason in reasons(job)[-1]
+
+
+def test_prepare_after_implementation(job):
+    job.workflow.tests.setup = [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; Path('output').touch() if Path('b').exists() else None",
+    ]
+    assert job.execute().state is RunState.FAILED
+    assert ".gitignore" in reasons(job)[-1]
+
+
+def test_skip_tests(job, monkeypatch):
+    from banjang.adapters import claude
+    from banjang.adapters.base import AgentResult, AgentStatus
+
+    def implement(prompt, cwd, **options):
+        assert "allowed_commands" not in options
+        assert "테스트 명령" not in prompt
+        (cwd / "a").write_text("new\n")
+        return AgentResult(AgentStatus.SUCCESS, "완료")
+
+    monkeypatch.setattr(claude, "run_agent", implement)
+    job.workflow.review.kind = "none"
+    job.workflow.tests = None
+    assert job.execute().state is RunState.AWAITING_APPROVAL
+    assert "테스트 생략" in reasons(job)
+    assert job.execute("approve").state is RunState.SUCCEEDED
+    assert reasons(job)[-1] == "테스트 관문 없이 병합 성공"
+
+
+def test_previous_workflow(job, monkeypatch):
+    from banjang.adapters import claude
+    from banjang.adapters.base import AgentResult, AgentStatus
+
+    data = job.workflow.model_dump(mode="json")
+    data["tests"] = {"command": ["/usr/bin/true"], "timeout_seconds": 120}
+    data["review"] = {"kind": "none"}
+    key = job.store.start_run(
+        job.workflow.task,
+        job.workflow.repo,
+        worktree={
+            "workflow": data,
+            "branch": job.worktree.branch,
+            "path": str(job.worktree.path),
+        },
+    )
+    monkeypatch.setattr(
+        claude, "run_agent", lambda *a, **kw: AgentResult(AgentStatus.SUCCESS, "완료")
+    )
+    previous = WorkflowRun.resume_job(job.store, key)
+    assert previous.workflow.tests.setup is None
+    assert previous.execute().state is RunState.AWAITING_APPROVAL
+    assert "테스트 생략" in reasons(previous)

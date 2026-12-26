@@ -1,25 +1,47 @@
 """실행 시간 제한은 승인 대기 전까지 적용하며 사람의 결정과 로컬 병합에는 적용하지 않습니다."""
 
+import fcntl
 import json
 import os
+import shlex
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Literal
+from uuid import uuid4
 
 from . import billing
-from .adapters import claude
-from .adapters.base import AgentStatus
+from .adapters import claude, codex
+from .adapters.base import AgentResult, AgentStatus
 from .git import GitError, Worktree, create_worktree, git, remove_worktree
 from .orchestrator import Orchestrator, ReviewResult, Steps
 from .replay import RunSnapshot, replay
+from .retry import tail
 from .runner import CommandResult, run_command
 from .state import RunState, is_terminal
 from .store import EventStore
+from .tools import with_search_path
 from .workflow import Workflow
 
 RUN_PREFIX = "banjang/run-"
+_worktree_locks: dict[Path, Lock] = {}
+_registry_lock = Lock()
+
+
+WAIT_FOR_MERGE = "선행 작업이 병합될 때까지 기다려 주세요."
+
+
+def dependency_states(store: EventStore, events: list[dict]) -> dict[str, RunState]:
+    for event in events:
+        if event["type"] == "dependencies_set":
+            return {
+                parent["id"]: replay(store.events(parent["run_id"])).state
+                for parent in event["payload"]["depends_on"]
+            }
+    return {}
 
 
 def parse_review(text: str) -> ReviewResult:
@@ -37,70 +59,230 @@ def parse_review(text: str) -> ReviewResult:
 
 
 def worktree_diff(wt: Worktree) -> str:
+    original = git(wt.repo, "rev-parse", "HEAD").strip()
+    base = git(wt.path, "merge-base", original, "HEAD").strip()
     # 새 파일도 보여 주되 실제 인덱스의 스테이징 상태를 보존합니다.
     with TemporaryDirectory() as directory:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
         for args in (
             ["read-tree", "HEAD"],
             ["add", "-A"],
-            ["diff", "--cached", "--no-ext-diff", "HEAD"],
+            ["diff", "--cached", "--no-ext-diff", base],
         ):
-            result = run_command(["git", *args], wt.path, env=env)
+            result = run_command(["git", *args], wt.path, env=with_search_path(env))
             if not result.ok:
                 raise GitError(result)
         return result.stdout
 
 
-def merge_worktree(wt: Worktree, message: str) -> CommandResult:
+def conflict_paths(repo: Path) -> str:
+    paths = git(repo, "diff", "--name-only", "--diff-filter=U", "-z")
+    names = ", ".join(paths.rstrip("\0").split("\0"))
+    return names if len(names) <= 400 else names[:399] + "…"
+
+
+def _dirty(path: Path) -> bool:
+    return bool(git(path, "status", "--porcelain", "--untracked-files=all"))
+
+
+def _git_path(path: Path, name: str) -> Path:
+    return path / git(path, "rev-parse", "--git-path", name).rstrip("\n")
+
+
+def _ancestor(repo: Path, older: str, newer: str) -> bool:
+    result = run_command(
+        ["git", "merge-base", "--is-ancestor", older, newer],
+        repo,
+        env=with_search_path(os.environ),
+    )
+    if result.exit_code not in (0, 1):
+        raise GitError(result)
+    return result.ok
+
+
+def _failure(reason: str) -> CommandResult:
+    return CommandResult([], None, "", "", reason)
+
+
+def merge_worktree(
+    wt: Worktree, message: str, run_tests: Callable[[], CommandResult]
+) -> CommandResult:
     try:
-        if not git(wt.repo, "branch", "--show-current").strip():
-            return CommandResult([], None, "", "", "원본 브랜치가 없습니다.")
-        merge_head = (
-            wt.repo / git(wt.repo, "rev-parse", "--git-path", "MERGE_HEAD").strip()
-        )
-        if merge_head.exists():
-            return CommandResult([], None, "", "", "원본에서 병합이 진행 중입니다.")
-        if git(wt.path, "status", "--porcelain", "--untracked-files=all"):
-            if git(wt.repo, "status", "--porcelain", "--untracked-files=all"):
-                return CommandResult(
-                    [], None, "", "", "원본 작업 트리에 변경이 있습니다."
-                )
-            git(wt.path, "add", "-A")
-            git(wt.path, "commit", "-m", message)
-        commit = git(wt.path, "rev-parse", "HEAD").strip()
-        check = run_command(
-            ["git", "merge-base", "--is-ancestor", commit, "HEAD"], wt.repo
-        )
-        if check.exit_code != 1:
-            return check
-        if git(wt.repo, "status", "--porcelain", "--untracked-files=all"):
-            return CommandResult([], None, "", "", "원본 작업 트리에 변경이 있습니다.")
-        result = run_command(
-            ["git", "merge", "--no-edit", "--no-overwrite-ignore", commit], wt.repo
-        )
-        if (
-            not result.ok
-            and merge_head.exists()
-            and merge_head.read_text().strip() == commit
-        ):
-            git(wt.repo, "merge", "--abort")
-        return result
+        common = wt.repo / git(wt.repo, "rev-parse", "--git-common-dir").rstrip("\n")
+        # 대기 중인 프로세스도 같은 파일을 잠그도록 닫은 뒤에도 삭제하지 않습니다.
+        with (common / "banjang-merge.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return _merge_locked(wt, message, run_tests)
     except GitError as exc:
         return exc.result
+    except OSError as exc:
+        return _failure(f"병합 준비 실패: {exc}")
+
+
+def _merge_locked(
+    wt: Worktree, message: str, run_tests: Callable[[], CommandResult]
+) -> CommandResult:
+    branch = git(wt.repo, "branch", "--show-current").strip()
+    if not branch:
+        return _failure("원본 브랜치가 없습니다.")
+    merge_head = _git_path(wt.repo, "MERGE_HEAD")
+    if merge_head.exists():
+        return _failure("원본에서 병합이 진행 중입니다.")
+    if conflicts := conflict_paths(wt.path):
+        return _failure(f"작업 트리에 해결되지 않은 병합 충돌: {conflicts}")
+
+    # 재개 시 테스트가 남긴 파일을 새 작업으로 자동 커밋하지 않습니다.
+    marker = _git_path(wt.path, "banjang-test-head")
+    if _dirty(wt.path):
+        if marker.exists():
+            commit = git(wt.path, "rev-parse", "HEAD").strip()
+            if marker.read_text() == commit and _ancestor(wt.repo, commit, "HEAD"):
+                return CommandResult([], 0, "", "")
+            return _failure(
+                "테스트 후 작업 트리에 남은 변경을 정리하고 다시 승인해 주세요."
+            )
+        if _dirty(wt.repo):
+            return _failure("원본 작업 트리에 변경이 있습니다.")
+        git(wt.path, "add", "-A")
+        git(wt.path, "commit", "-m", message)
+    commit = git(wt.path, "rev-parse", "HEAD").strip()
+    original = git(wt.repo, "rev-parse", "HEAD").strip()
+    if git(wt.repo, "branch", "--show-current").strip() != branch:
+        return _failure("원본 브랜치가 바뀌었습니다. 다시 승인해 주세요.")
+    if _ancestor(wt.repo, commit, original):
+        return CommandResult([], 0, "", "")
+    if _dirty(wt.repo):
+        return _failure("원본 작업 트리에 변경이 있습니다.")
+
+    env = with_search_path(os.environ)
+    if not _ancestor(wt.repo, original, commit):
+        pending = _git_path(wt.path, "MERGE_HEAD")
+        if pending.exists():
+            return _failure("작업 트리에서 병합이 진행 중입니다.")
+        result = run_command(
+            [
+                "git",
+                "merge",
+                "--no-edit",
+                "--no-overwrite-ignore",
+                "--no-autostash",
+                "--commit",
+                "-m",
+                f"{message} - 원본 변경 병합",
+                original,
+            ],
+            wt.path,
+            env=env,
+        )
+        if not result.ok:
+            if pending.exists() and pending.read_text().strip() == original:
+                try:
+                    if conflicts := conflict_paths(wt.path):
+                        result.error = f"병합 충돌: {conflicts}"
+                finally:
+                    git(wt.path, "merge", "--abort")
+            return result
+
+    candidate = git(wt.path, "rev-parse", "HEAD").strip()
+    marker.write_text(candidate)
+    test = run_tests()
+    if not _dirty(wt.path):
+        marker.unlink(missing_ok=True)
+    if not test.ok:
+        reason = test.error or f"종료 코드 {test.exit_code}"
+        log = tail(f"{test.stdout}\n{test.stderr}".strip())
+        return _failure(f"병합 전 테스트 실패: {reason}\n{log}".rstrip())
+    if (
+        git(wt.repo, "branch", "--show-current").strip() != branch
+        or git(wt.repo, "rev-parse", "HEAD").strip() != original
+        or merge_head.exists()
+        or _dirty(wt.repo)
+    ):
+        return _failure(
+            "원본이 변경되었습니다. 변경 내용을 확인하고 다시 승인해 주세요."
+        )
+    return run_command(
+        ["git", "merge", "--ff-only", "--no-overwrite-ignore", candidate],
+        wt.repo,
+        env=env,
+    )
+
+
+def commit_title(task: str, name: str) -> str:
+    for line in task.splitlines():
+        if title := line.strip():
+            title = title.removesuffix(".").rstrip()
+            for ending in ("해 주세요", "해주세요"):
+                if title.endswith(ending):
+                    title = title.removesuffix(ending).rstrip()
+                    break
+            return (title or name)[:72]
+    return name[:72]
 
 
 def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
     agent = workflow.agent
     tests = workflow.tests
+    command = shlex.join(tests.command) if tests else ""
+    skipped = tests is None or tests.command == ["/usr/bin/true"]
+
+    def execute(args, timeout):
+        return run_command(
+            args,
+            worktree.path,
+            timeout=timeout,
+            env=with_search_path(billing.subscription_env(os.environ)),
+        )
+
+    def changes():
+        status = git(
+            worktree.path,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--no-renames",
+            "-z",
+        )
+        return set(status.split("\0")) - {""}
+
+    def prepare(*, before_agent=False):
+        if not tests or not tests.setup:
+            return None
+        before = changes()
+        if before_agent and before:
+            return None
+        result = execute(tests.setup, tests.setup_timeout_seconds)
+        if changes() - before:
+            return _failure(
+                "준비 명령이 Git 변경을 만들었습니다. .gitignore를 확인해 주세요."
+            )
+        if result.error:
+            return _failure(f"준비 명령 실행 실패: {result.error}")
+        if not result.ok:
+            result.stderr += f"\n준비 명령 실패 (종료 코드 {result.exit_code})"
+            return result
+        return None
 
     def invoke(prompt, *, read_only=False):
-        result = claude.run_agent(
+        adapter = codex if agent.kind == "codex" else claude
+        options = {}
+        if not read_only and tests:
+            if failed := prepare(before_agent=True):
+                reason = failed.error or tail(f"{failed.stdout}\n{failed.stderr}", 450)
+                return AgentResult(AgentStatus.NOT_RUN, f"구현 전 준비 실패: {reason}")
+            if tests.setup:
+                prompt += "\n준비 명령은 반장이 실행하므로 직접 실행하지 마세요."
+            prompt += f"\n테스트 명령: {command}을 실행해 확인할 수 있습니다"
+            if adapter is claude:
+                options["allowed_commands"] = [command]
+        result = adapter.run_agent(
             prompt,
             worktree.path,
             model=agent.model,
             timeout=agent.timeout_seconds,
             read_only=read_only,
             billing=workflow.billing,
+            **options,
         )
         steps.cost["cost_usd"] = result.cost_usd
         if workflow.billing is billing.BillingMode.SUBSCRIPTION:
@@ -108,12 +290,11 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
         return result
 
     def run_tests():
-        return run_command(
-            tests.command,
-            worktree.path,
-            timeout=tests.timeout_seconds,
-            env=billing.subscription_env(os.environ),
-        )
+        if tests is None:
+            return CommandResult([], 0, "", "")
+        if failed := prepare():
+            return failed
+        return execute(tests.command, tests.timeout_seconds)
 
     def review():
         if workflow.review.kind == "none":
@@ -129,7 +310,20 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
         return parse_review(result.summary)
 
     steps = Steps(
-        invoke, run_tests, review, lambda: merge_worktree(worktree, workflow.name)
+        invoke,
+        run_tests,
+        review,
+        lambda: merge_worktree(
+            worktree,
+            workflow.title or commit_title(workflow.task, workflow.name),
+            run_tests,
+        ),
+        test_success="테스트 생략" if skipped else "테스트 통과",
+        merge_success=(
+            "테스트 관문 없이 병합 성공"
+            if skipped
+            else "병합 전 테스트 통과 후 병합 성공"
+        ),
     )
     return steps
 
@@ -158,7 +352,16 @@ class WorkflowRun:
             billing.require_subscription(
                 billing.check_auth(workflow.agent.kind, workflow.repo)
             )
-        wt = create_worktree(workflow.repo, workflow.base, prefix=RUN_PREFIX)
+        repo = workflow.repo.resolve()
+        with _registry_lock:
+            lock = _worktree_locks.setdefault(repo, Lock())
+        with lock:
+            wt = create_worktree(
+                repo,
+                workflow.base,
+                name=uuid4().hex,
+                prefix=RUN_PREFIX,
+            )
         try:
             data = {
                 "path": str(wt.path),
@@ -174,6 +377,25 @@ class WorkflowRun:
             remove_worktree(wt)
             raise
         return cls.open(store, key)
+
+    @classmethod
+    def resume_job(cls, store: EventStore, run_id: str) -> "WorkflowRun":
+        events = store.events(run_id)
+        parents = dependency_states(store, events)
+        if any(state != RunState.SUCCEEDED for state in parents.values()):
+            raise ValueError(WAIT_FOR_MERGE)
+        if replay(events).state == RunState.CREATED and not any(
+            e["type"] == "worktree_created" for e in events
+        ):
+            for event in events:
+                if event["type"] == "workflow_loaded":
+                    config = event["payload"]["workflow"]
+                    if parents:
+                        config["base"] = "HEAD"
+                    return cls.start(
+                        store, Workflow.model_validate(config), run_id=run_id
+                    )
+        return cls.open(store, run_id)
 
     @classmethod
     def open(cls, store: EventStore, run_id: str) -> "WorkflowRun":
@@ -195,7 +417,7 @@ class WorkflowRun:
                 for event in events
                 if event["type"] == "state_changed"
             ),
-            run["created_at"],
+            next(e["created_at"] for e in events if e["type"] == "worktree_created"),
         )
         deadline = datetime.fromisoformat(started_at) + timedelta(
             seconds=workflow.limits.run_timeout_seconds

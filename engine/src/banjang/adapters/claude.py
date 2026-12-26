@@ -3,16 +3,37 @@ from pathlib import Path
 
 from ..billing import BillingMode, agent_env
 from ..runner import CommandResult, run_command
-from .base import AgentResult, AgentStatus
+from ..tools import find_tool
+from .base import USAGE_LIMIT_MARKERS, AgentResult, AgentStatus, token_count
 
 AGENT_TIMEOUT_SECONDS = 300
 ALLOWED_TOOLS = "Read Edit Write Glob Grep"
-USAGE_LIMIT_MARKERS = ("usage limit", "rate limit", "limit reached", "quota")
+BLOCKED_COMMANDS = (
+    "git commit",
+    "git push",
+    "git merge",
+    "git reset",
+    "git checkout",
+    "rm",
+)
 
 
 def build_claude_args(
-    prompt: str, model: str = "sonnet", *, read_only: bool = False
+    prompt: str,
+    model: str | None = None,
+    *,
+    read_only: bool = False,
+    add_dir: Path | None = None,
+    allowed_commands: list[str] | None = None,
 ) -> list[str]:
+    allowed = "Read Glob Grep" if read_only else ALLOWED_TOOLS
+    denied = "Bash Edit Write NotebookEdit" if read_only else "Bash"
+    mode = "dontAsk" if read_only else "acceptEdits"
+    if not read_only and allowed_commands:
+        # acceptEdits는 일부 파일 조작 명령도 자동 승인하므로 추가 승인을 차단합니다.
+        mode = "dontAsk"
+        allowed += "".join(f" Bash({cmd}:*)" for cmd in allowed_commands)
+        denied = " ".join(f"Bash({cmd}:*)" for cmd in BLOCKED_COMMANDS)
     args = [
         "claude",
         "-p",
@@ -20,17 +41,19 @@ def build_claude_args(
         "--output-format",
         "json",
         "--model",
-        model,
+        model if model is not None else "sonnet",
         "--permission-mode",
-        "dontAsk" if read_only else "acceptEdits",
+        mode,
         "--allowedTools",
-        "Read Glob Grep" if read_only else ALLOWED_TOOLS,
+        allowed,
         "--disallowedTools",
-        "Bash Edit Write NotebookEdit" if read_only else "Bash",
+        denied,
         "--no-session-persistence",
     ]
     if read_only:
         args.extend(["--tools", "Read,Glob,Grep"])
+    if add_dir is not None:
+        args.extend(["--add-dir", str(add_dir)])
     return args
 
 
@@ -58,7 +81,24 @@ def parse_agent_output(raw: CommandResult) -> AgentResult:
         return AgentResult(AgentStatus.FAILED, "응답 객체가 없습니다.")
     summary = str(data.get("result", ""))
     cost = data.get("total_cost_usd")
+    usage = data.get("usage")
+    counts = [
+        token_count(usage, key)
+        for key in (
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        )
+    ]
+    models = data.get("modelUsage")
+    windows = {
+        size
+        for item in (models.values() if isinstance(models, dict) else [])
+        if (size := token_count(item, "contextWindow"))
+    }
     meta = {
+        "context_tokens": sum(counts) if None not in counts else None,
+        "context_window": windows.pop() if len(windows) == 1 else None,
         "cost_usd": cost if type(cost) in (int, float) else None,
         "turns": data.get("num_turns"),
         "duration_ms": data.get("duration_ms"),
@@ -75,14 +115,24 @@ def run_agent(
     cwd: Path,
     timeout: float = AGENT_TIMEOUT_SECONDS,
     *,
-    model: str = "sonnet",
+    model: str | None = None,
     read_only: bool = False,
+    add_dir: Path | None = None,
     billing: BillingMode = BillingMode.SUBSCRIPTION,
+    allowed_commands: list[str] | None = None,
 ) -> AgentResult:
-    raw = run_command(
-        build_claude_args(prompt, model, read_only=read_only),
-        cwd,
-        timeout=timeout,
-        env=agent_env(billing),
+    env = agent_env(billing)
+    path = find_tool("claude", env)
+    if path is None:
+        reason = "에이전트 실행 파일을 찾을 수 없습니다."
+        return AgentResult(AgentStatus.NOT_RUN, reason)
+    args = build_claude_args(
+        prompt,
+        model,
+        read_only=read_only,
+        add_dir=add_dir,
+        allowed_commands=allowed_commands,
     )
+    args[0] = path
+    raw = run_command(args, cwd, timeout=timeout, env=env)
     return parse_agent_output(raw)

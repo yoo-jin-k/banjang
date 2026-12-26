@@ -1,0 +1,38 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "repo": {
+      "title": "Repo",
+      "type": "string"
+    },
+    "command": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Command"
+    },
+    "setup": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Setup"
+    }
+  },
+  "required": [
+    "repo",
+    "command",
+    "setup"
+  ],
+  "title": "ProjectTestsRequest",
+  "type": "object"
+}

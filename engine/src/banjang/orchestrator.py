@@ -30,6 +30,8 @@ class Steps:
     merge: Callable[[], CommandResult]
     cost: dict = field(default_factory=dict, init=False)
     failure: Callable[[], str | None] = lambda: None
+    merge_success: str = "병합 성공"
+    test_success: str = "테스트 통과"
 
 
 class Orchestrator:
@@ -136,7 +138,7 @@ class Orchestrator:
             if test.error:
                 return RunState.FAILED, test.error
             if test.ok:
-                return RunState.REVIEWING, "테스트 통과"
+                return RunState.REVIEWING, self.steps.test_success
             if retry is RunState.IMPLEMENTING:
                 # 복원 시 원래 작업을 중복해서 붙이지 않도록 피드백 부분만 저장합니다.
                 return retry, feedback_prompt("", test).strip()
@@ -153,8 +155,11 @@ class Orchestrator:
         if snap.state is RunState.MERGING:
             merge = self.steps.merge()
             if merge.ok:
-                return RunState.SUCCEEDED, "병합 성공"
-            return RunState.FAILED, merge.error or tail(
-                merge.stderr
-            ) or f"병합 종료 코드 {merge.exit_code}"
+                if not merge.args:
+                    return RunState.SUCCEEDED, "이미 원본에 반영된 작업입니다."
+                return RunState.SUCCEEDED, self.steps.merge_success
+            reason = merge.error or tail(merge.stderr)
+            if not reason:
+                reason = f"병합 종료 코드 {merge.exit_code}"
+            return RunState.AWAITING_APPROVAL, reason
         raise ValueError(snap.state)

@@ -138,8 +138,17 @@ def test_resume_incomplete_test(store, steps, tmp_path):
 def test_merge_failure(store, steps, tmp_path):
     steps.merge.return_value = FAIL
     engine = Orchestrator(store, steps)
-    assert engine.approve(engine.start("작업", tmp_path)).state is RunState.FAILED
+    key = engine.start("작업", tmp_path)
+    assert engine.approve(key).state is RunState.AWAITING_APPROVAL
+    assert store.run(key)["finished_at"] is None
+    change = store.events(key)[-1]["payload"]
+    assert change["reason"] == "병합 종료 코드 1"
+    assert engine.resume(key).state is RunState.AWAITING_APPROVAL
     steps.merge.assert_called_once()
+    steps.merge.return_value = PASS
+    assert engine.approve(key).state is RunState.SUCCEEDED
+    assert steps.merge.call_count == 2
+    steps.implement.assert_called_once()
 
 
 def test_restart_keeps_retry_limit_and_feedback(store, steps, tmp_path):

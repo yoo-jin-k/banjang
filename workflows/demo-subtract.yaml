@@ -1,0 +1,20 @@
+# 시연용 순서표입니다. 거절하면 연습용 저장소가 그대로 남아 다시 시연할 수 있습니다.
+name: demo-subtract
+repo: ../../banjang-playground
+base: HEAD
+task: |
+  calc.py에 두 수의 차를 돌려주는 subtract(a, b) 함수를 추가하고,
+  test_calc.py에 subtract를 검증하는 테스트를 하나 추가해 주세요.
+  기존 함수와 테스트는 바꾸지 마세요.
+agent:
+  kind: claude
+  model: sonnet
+  timeout_seconds: 300
+tests:
+  command: ["uvx", "pytest", "-q"]
+  timeout_seconds: 120
+review:
+  kind: none
+limits:
+  max_retries: 2
+  run_timeout_seconds: 1800

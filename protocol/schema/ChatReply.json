@@ -1,0 +1,160 @@
+{
+  "$defs": {
+    "ChatFile": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "size": {
+          "minimum": 0,
+          "title": "Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "size"
+      ],
+      "title": "ChatFile",
+      "type": "object"
+    },
+    "ContextUsage": {
+      "additionalProperties": false,
+      "properties": {
+        "used": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Used"
+        },
+        "window": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Window"
+        },
+        "source": {
+          "enum": [
+            "reported",
+            "estimated"
+          ],
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "used",
+        "window",
+        "source"
+      ],
+      "title": "ContextUsage",
+      "type": "object"
+    },
+    "ProposedTask": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "maxLength": 60,
+              "minLength": 1,
+              "pattern": "^[^\\r\\n]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Title"
+        },
+        "task": {
+          "maxLength": 4000,
+          "pattern": "\\S",
+          "title": "Task",
+          "type": "string"
+        },
+        "depends_on": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Depends On",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "task"
+      ],
+      "title": "ProposedTask",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "reply": {
+      "title": "Reply",
+      "type": "string"
+    },
+    "tasks": {
+      "items": {
+        "$ref": "#/$defs/ProposedTask"
+      },
+      "maxItems": 5,
+      "title": "Tasks",
+      "type": "array"
+    },
+    "context": {
+      "$ref": "#/$defs/ContextUsage"
+    },
+    "workspace": {
+      "title": "Workspace",
+      "type": "string"
+    },
+    "files": {
+      "items": {
+        "$ref": "#/$defs/ChatFile"
+      },
+      "maxItems": 50,
+      "title": "Files",
+      "type": "array"
+    },
+    "warning": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Warning"
+    }
+  },
+  "required": [
+    "reply",
+    "tasks",
+    "context",
+    "workspace",
+    "files"
+  ],
+  "title": "ChatReply",
+  "type": "object"
+}

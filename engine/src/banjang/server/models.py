@@ -1,10 +1,18 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, RootModel
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    RootModel,
+    field_validator,
+    model_validator,
+)
 
-from ..billing import Status
+from ..billing import AgentName, Status
 from ..state import RunState
+from ..workflow import AgentChoice, TaskTitle
 
 
 class Message(BaseModel):
@@ -17,8 +25,114 @@ class Ready(Message):
     token: str
 
 
-class StartRequest(Message):
-    workflow_path: str = Field(pattern=r"\S")
+class RunSource(Message):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "anyOf": [
+                {
+                    "required": ["workflow_path"],
+                    "properties": {"workflow_path": {"type": "string"}},
+                },
+                {"required": ["repo"], "properties": {"repo": {"type": "string"}}},
+            ]
+        }
+    )
+
+    workflow_path: str | None = Field(default=None, pattern=r"\S")
+    repo: str | None = None
+
+    @model_validator(mode="after")
+    def require_source(self):
+        if self.workflow_path is None and not self.repo:
+            raise ValueError("순서표나 작업 폴더가 필요합니다.")
+        return self
+
+
+class StartRequest(RunSource):
+    title: TaskTitle = None
+    agent: AgentChoice | None = None
+    task: str | None = Field(default=None, pattern=r"\S", max_length=4000)
+
+
+class ChatMessage(Message):
+    role: Literal["user", "assistant"]
+    text: str = Field(pattern=r"\S", max_length=8000)
+
+
+CHAT_ID = r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+
+
+class ChatRequest(Message):
+    chat_id: str = Field(pattern=CHAT_ID)
+    repo: str | None = None
+    lead: AgentChoice
+    messages: list[ChatMessage] = Field(min_length=1, max_length=40)
+
+    @field_validator("messages")
+    @classmethod
+    def last_user(cls, messages):
+        if messages[-1].role != "user":
+            raise ValueError("마지막 메시지는 사용자 메시지여야 합니다.")
+        return messages
+
+
+class ProposedTask(Message):
+    id: str
+    title: TaskTitle = None
+    task: str = Field(pattern=r"\S", max_length=4000)
+    depends_on: list[str] = Field(default_factory=list)
+
+    @field_validator("depends_on")
+    @classmethod
+    def distinct_dependencies(cls, values: list[str]) -> list[str]:
+        if len(set(values)) != len(values):
+            raise ValueError("선행 작업이 중복됩니다.")
+        return values
+
+
+class PlanTask(ProposedTask):
+    agent: AgentChoice
+
+
+class PlanRequest(RunSource):
+    tasks: list[PlanTask] = Field(min_length=1, max_length=5)
+
+
+class PlanRun(Message):
+    id: str
+    run_id: str
+
+
+class PlanStarted(Message):
+    runs: list[PlanRun]
+
+
+class LeadProposal(Message):
+    reply: str
+    tasks: list[ProposedTask] = Field(max_length=5)
+
+
+class ChatFile(Message):
+    path: str
+    size: int = Field(ge=0)
+
+
+class ContextUsage(Message):
+    used: int | None
+    window: int | None
+    source: Literal["reported", "estimated"]
+
+
+class CompactReply(Message):
+    summary: str = Field(min_length=1, max_length=6000)
+    context: ContextUsage
+
+
+class ChatReply(LeadProposal):
+    context: ContextUsage
+    workspace: str
+    files: list[ChatFile] = Field(max_length=50)
+    warning: str | None = None
 
 
 class RejectRequest(Message):
@@ -87,10 +201,62 @@ class Notification(Message):
     event: Event
 
 
+class UsageWindow(Message):
+    label: str
+    used_percent: float = Field(ge=0, le=100)
+    resets_at: datetime | None
+
+
+class AgentUsage(Message):
+    agent: Literal["claude", "codex"]
+    ok: bool
+    detail: str | None
+    windows: list[UsageWindow]
+    checked_at: datetime
+
+
+class Usage(Message):
+    agents: list[AgentUsage]
+
+
+class ProjectTestsRequest(Message):
+    repo: str
+    command: str | None
+    setup: str | None
+
+
+class Suggestion(Message):
+    command: str
+    setup: str | None = None
+
+
+class ProjectTests(ProjectTestsRequest):
+    configured: bool
+    suggestion: Suggestion | None
+
+
+LoginState = Literal["idle", "running", "succeeded", "failed", "timed_out", "cancelled"]
+
+
+class Login(Message):
+    agent: AgentName
+    state: LoginState
+    message: str
+
+
 SCHEMAS = (
+    Login,
+    ProjectTestsRequest,
+    ProjectTests,
+    Usage,
     Status,
     Ready,
     StartRequest,
+    PlanRequest,
+    PlanStarted,
+    ChatRequest,
+    ChatReply,
+    CompactReply,
     RejectRequest,
     RunList,
     Detail,

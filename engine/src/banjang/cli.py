@@ -11,7 +11,7 @@ from .replay import replay
 from .state import RunState, is_terminal
 from .store import DEFAULT_DB_PATH, EventStore
 from .wiring import WorkflowRun
-from .workflow import load_workflow
+from .workflow import AgentChoice, load_workflow
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
 Database = Annotated[Path, typer.Option("--db")]
@@ -30,8 +30,17 @@ def session(db: Path):
         raise typer.Exit(1) from exc
 
 
-def report(run_id: str, state: RunState):
+def report(run_id: str, state: RunState, store: EventStore | None = None):
     typer.echo(f"{run_id} {state.value}")
+    if store is not None and state is RunState.AWAITING_APPROVAL:
+        change = next(
+            e["payload"]
+            for e in reversed(store.events(run_id))
+            if e["type"] == "state_changed"
+        )
+        if change["from"] == RunState.MERGING.value:
+            typer.echo(f"병합 실패: {change['reason']}", err=True)
+            raise typer.Exit(1)
     if is_terminal(state) and state is not RunState.SUCCEEDED:
         raise typer.Exit(1)
 
@@ -42,22 +51,32 @@ def doctor():
 
 
 @app.command()
-def run(workflow: Path, db: Database = DEFAULT_DB_PATH):
+def run(
+    workflow: Path,
+    db: Database = DEFAULT_DB_PATH,
+    agent: str | None = None,
+    model: str | None = None,
+):
     with session(db) as store:
-        job = WorkflowRun.start(store, load_workflow(workflow))
+        plan = load_workflow(workflow)
+        if agent is not None or model is not None:
+            kind = plan.agent.kind if agent is None else agent
+            plan = plan.with_agent(AgentChoice(kind=kind, model=model))
+        job = WorkflowRun.start(store, plan)
         report(job.run_id, job.execute().state)
 
 
 @app.command()
 def resume(run_id: str, db: Database = DEFAULT_DB_PATH):
     with session(db) as store:
-        report(run_id, WorkflowRun.open(store, run_id).execute().state)
+        job = WorkflowRun.resume_job(store, run_id)
+        report(run_id, job.execute().state, store)
 
 
 @app.command()
 def approve(run_id: str, db: Database = DEFAULT_DB_PATH):
     with session(db) as store:
-        report(run_id, WorkflowRun.open(store, run_id).execute("approve").state)
+        report(run_id, WorkflowRun.open(store, run_id).execute("approve").state, store)
 
 
 @app.command()

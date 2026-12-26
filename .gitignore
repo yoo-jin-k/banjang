@@ -6,10 +6,20 @@ __pycache__/
 .ruff_cache/
 
 # 실행 데이터
+.banjang/
 *.db
 *.db-journal
 *.db-wal
 *.db-shm
+
+.env
+.env.*
+
+# 문서와 로컬 지침은 정리한 뒤 공개합니다.
+README.md
+AGENTS.md
+CLAUDE.md
+docs/decisions.md
 
 # Node (3단계부터)
 node_modules/

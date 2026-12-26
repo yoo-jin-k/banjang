@@ -11,6 +11,21 @@ def change(before, after, reason=""):
     }
 
 
+def test_replay_merge_retry():
+    events = [
+        change("created", "implementing"),
+        change("implementing", "testing"),
+        change("testing", "reviewing"),
+        change("reviewing", "awaiting_approval"),
+        change("awaiting_approval", "merging"),
+        change("merging", "awaiting_approval", "병합 충돌: a"),
+    ]
+    assert replay(events) == RunSnapshot(RunState.AWAITING_APPROVAL, 1)
+    events.append(change("awaiting_approval", "merging"))
+    events.append(change("merging", "succeeded"))
+    assert replay(events) == RunSnapshot(RunState.SUCCEEDED, 1)
+
+
 def test_empty_history():
     assert replay([]) == RunSnapshot(RunState.CREATED, 0)
 

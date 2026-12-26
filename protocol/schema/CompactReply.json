@@ -1,0 +1,64 @@
+{
+  "$defs": {
+    "ContextUsage": {
+      "additionalProperties": false,
+      "properties": {
+        "used": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Used"
+        },
+        "window": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Window"
+        },
+        "source": {
+          "enum": [
+            "reported",
+            "estimated"
+          ],
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "used",
+        "window",
+        "source"
+      ],
+      "title": "ContextUsage",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "summary": {
+      "maxLength": 6000,
+      "minLength": 1,
+      "title": "Summary",
+      "type": "string"
+    },
+    "context": {
+      "$ref": "#/$defs/ContextUsage"
+    }
+  },
+  "required": [
+    "summary",
+    "context"
+  ],
+  "title": "CompactReply",
+  "type": "object"
+}

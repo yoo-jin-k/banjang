@@ -1,0 +1,102 @@
+{
+  "$defs": {
+    "AgentUsage": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "enum": [
+            "claude",
+            "codex"
+          ],
+          "title": "Agent",
+          "type": "string"
+        },
+        "ok": {
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Detail"
+        },
+        "windows": {
+          "items": {
+            "$ref": "#/$defs/UsageWindow"
+          },
+          "title": "Windows",
+          "type": "array"
+        },
+        "checked_at": {
+          "format": "date-time",
+          "title": "Checked At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent",
+        "ok",
+        "detail",
+        "windows",
+        "checked_at"
+      ],
+      "title": "AgentUsage",
+      "type": "object"
+    },
+    "UsageWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "title": "Label",
+          "type": "string"
+        },
+        "used_percent": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Used Percent",
+          "type": "number"
+        },
+        "resets_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Resets At"
+        }
+      },
+      "required": [
+        "label",
+        "used_percent",
+        "resets_at"
+      ],
+      "title": "UsageWindow",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "agents": {
+      "items": {
+        "$ref": "#/$defs/AgentUsage"
+      },
+      "title": "Agents",
+      "type": "array"
+    }
+  },
+  "required": [
+    "agents"
+  ],
+  "title": "Usage",
+  "type": "object"
+}

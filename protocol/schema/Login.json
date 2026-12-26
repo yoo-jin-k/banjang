@@ -1,0 +1,36 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "agent": {
+      "enum": [
+        "claude",
+        "codex"
+      ],
+      "title": "Agent",
+      "type": "string"
+    },
+    "state": {
+      "enum": [
+        "idle",
+        "running",
+        "succeeded",
+        "failed",
+        "timed_out",
+        "cancelled"
+      ],
+      "title": "State",
+      "type": "string"
+    },
+    "message": {
+      "title": "Message",
+      "type": "string"
+    }
+  },
+  "required": [
+    "agent",
+    "state",
+    "message"
+  ],
+  "title": "Login",
+  "type": "object"
+}

@@ -2,7 +2,14 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+)
 
 from .billing import BillingMode
 
@@ -10,19 +17,46 @@ Text = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
 Seconds = Annotated[int, Field(strict=True, gt=0)]
 
 
+def normalize_title(value: object) -> str | None:
+    # 선택 제목이 잘못되어도 유효한 작업 목록은 유지합니다.
+    if not isinstance(value, str) or len(value) > 60 or "\0" in value:
+        return None
+    if value.splitlines() != [value]:
+        return None
+    return value.strip() or None
+
+
+TitleText = Annotated[
+    str, StringConstraints(min_length=1, max_length=60, pattern=r"^[^\r\n]+$")
+]
+TaskTitle = Annotated[TitleText | None, BeforeValidator(normalize_title)]
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class Agent(Settings):
-    kind: Literal["claude"] = "claude"
-    model: Text = "sonnet"
+AgentKind = Literal["claude", "codex"]
+ModelName = Annotated[
+    str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+]
+
+
+class AgentChoice(Settings):
+    kind: AgentKind
+    model: ModelName | None = None
+
+
+class Agent(AgentChoice):
+    kind: AgentKind = "claude"
     timeout_seconds: Seconds = 300
 
 
 class Tests(Settings):
     command: list[Text] = Field(default=["uvx", "pytest", "-q"], min_length=1)
     timeout_seconds: Seconds = 120
+    setup: list[Text] | None = Field(default=None, min_length=1)
+    setup_timeout_seconds: Seconds = 600
 
 
 class Review(Settings):
@@ -39,11 +73,17 @@ class Workflow(Settings):
     repo: Path
     base: Text = Field(default="HEAD", pattern="^[^-]")
     task: Text
+    title: TaskTitle = None
     billing: BillingMode = BillingMode.SUBSCRIPTION
     agent: Agent = Agent()
-    tests: Tests = Tests()
+    tests: Tests | None = Tests()
     review: Review = Review()
     limits: Limits = Limits()
+
+    def with_agent(self, choice: AgentChoice) -> "Workflow":
+        data = self.model_dump()
+        data["agent"].update(choice.model_dump())
+        return Workflow.model_validate(data)
 
     @field_validator("repo", mode="before")
     @classmethod

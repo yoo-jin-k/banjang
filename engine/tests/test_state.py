@@ -16,7 +16,7 @@ def test_transition_matrix():
         "testing": {"reviewing", "implementing", "failed"},
         "reviewing": {"awaiting_approval", "implementing", "failed"},
         "awaiting_approval": {"merging", "rejected", "failed"},
-        "merging": {"succeeded", "failed"},
+        "merging": {"succeeded", "failed", "awaiting_approval"},
     }
     for state in RunState:
         allowed = expected.get(state.value, set())

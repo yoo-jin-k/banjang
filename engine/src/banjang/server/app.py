@@ -2,54 +2,52 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Callable
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Semaphore
+from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteError
 
-from .. import billing
-from ..git import GitError
+from .. import billing, lead, scheduler
+from ..git import GitError, git
 from ..replay import replay
 from ..state import RunState, is_terminal
 from ..store import EventStore
-from ..wiring import WorkflowRun
-from ..workflow import Workflow, load_workflow
+from ..usage import UsageCache
+from ..wiring import WAIT_FOR_MERGE, WorkflowRun, dependency_states
+from ..workflow import Tests, Workflow, load_workflow
 from . import auth
+from .login import Logins
 from .models import (
+    ChatReply,
+    ChatRequest,
+    CompactReply,
     Detail,
     Diff,
     Notification,
+    PlanRequest,
+    PlanRun,
+    PlanStarted,
+    ProjectTests,
+    ProjectTestsRequest,
     RejectRequest,
     Result,
     RunList,
     StartRequest,
     Subscribe,
+    Usage,
 )
+from .project_tests import parse_command, project_settings
 
 Runner = Callable[[EventStore, str, str, str], None]
 
 
 def run_workflow(store: EventStore, key: str, action: str, reason: str):
-    events = store.events(key)
-    if any(e["type"] == "worktree_created" for e in events):
-        job = WorkflowRun.open(store, key)
-    else:
-        config = next(
-            (
-                e["payload"]["workflow"]
-                for e in events
-                if e["type"] == "workflow_loaded"
-            ),
-            None,
-        )
-        if config is None:
-            raise ValueError("순서표가 없습니다.")
-        job = WorkflowRun.start(store, Workflow.model_validate(config), run_id=key)
-    job.execute(action, reason)
+    WorkflowRun.resume_job(store, key).execute(action, reason)
 
 
 def detail(store: EventStore, key: str) -> Detail:
@@ -61,6 +59,14 @@ def detail(store: EventStore, key: str) -> Detail:
         events = store.events(key)
     snap = replay(events)
     return Detail(run=row, state=snap.state, attempt=snap.attempt, events=events)
+
+
+def task_result(state: RunState) -> scheduler.TaskResult:
+    if state in {RunState.AWAITING_APPROVAL, RunState.SUCCEEDED}:
+        return scheduler.TaskResult(scheduler.TaskOutcome.SUCCEEDED)
+    if state == RunState.USAGE_LIMITED:
+        return scheduler.TaskResult(scheduler.TaskOutcome.USAGE_LIMITED)
+    return scheduler.TaskResult(scheduler.TaskOutcome.FAILED)
 
 
 def create_app(
@@ -76,14 +82,60 @@ def create_app(
     active: set[str] = set()
     guard = Lock()
     tasks = set()
+    limits = WeakValueDictionary()
+    logins = Logins()
+
+    def release_dependents(completed: str | None = None) -> list[str]:
+        failures = {
+            RunState.FAILED: "실패로",
+            RunState.REJECTED: "거절로",
+            RunState.USAGE_LIMITED: "사용량 제한으로",
+        }
+        ready = []
+        with closing(EventStore(path)) as store, guard:
+            pending = {
+                row["run_id"]: json.loads(row["payload"])["depends_on"]
+                for row in store.conn.execute(
+                    "SELECT run_id, payload FROM events JOIN runs ON runs.id=run_id "
+                    "WHERE type='dependencies_set' AND finished_at IS NULL"
+                )
+            }
+            changed = {completed} if completed else None
+            while changed is None or changed:
+                failed = set()
+                for key, parents in pending.items():
+                    if key in active or (
+                        changed is not None
+                        and not any(p["run_id"] in changed for p in parents)
+                    ):
+                        continue
+                    events = store.events(key)
+                    if replay(events).state != RunState.CREATED:
+                        continue
+                    states = dependency_states(store, events)
+                    for name, state in states.items():
+                        if state in failures:
+                            reason = f"선행 작업 {name} {failures[state]} 시작하지 않았습니다."
+                            store.fail_waiting(key, reason, len(events))
+                            failed.add(key)
+                            break
+                    else:
+                        if completed and all(
+                            state == RunState.SUCCEEDED for state in states.values()
+                        ):
+                            ready.append(key)
+                changed = failed
+            active.update(ready)
+        return ready
 
     @asynccontextmanager
     async def lifespan(_app):
-        await asyncio.to_thread(lambda: EventStore(path).close())
+        await asyncio.to_thread(release_dependents)
         try:
             yield
         finally:
-            if tasks:
+            await logins.close()
+            while tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     app = FastAPI(
@@ -128,6 +180,14 @@ def create_app(
     async def database_error(request, exc):
         return auth.error(409, "실행 기록을 읽거나 저장할 수 없습니다.")
 
+    usage_cache = UsageCache()
+
+    @app.get("/api/usage")
+    async def usage(refresh: bool = False) -> Usage:
+        return await asyncio.to_thread(usage_cache.get, refresh)
+
+    app.include_router(logins.router)
+
     @app.get("/api/status")
     def status() -> billing.Status:
         return billing.status()
@@ -153,48 +213,201 @@ def create_app(
             except (ValueError, GitError, OSError) as exc:
                 raise HTTPException(409, "변경 내용을 조회할 수 없습니다.") from exc
 
-    def reserve(key):
+    @contextmanager
+    def reserve(store, key, action, initial):
+        # 대기 중인 실행의 잘못된 재개 요청이 병합 직후의 예약을 가로막지 않게 합니다.
         with guard:
-            if key in active:
+            if not initial and key in active:
                 raise HTTPException(409, "이미 실행 중입니다.")
+            events = store.events(key)
+            if not events:
+                raise HTTPException(404, "실행을 찾을 수 없습니다.")
+            state = replay(events).state
+            if initial and state != RunState.CREATED:
+                raise HTTPException(409, "이미 시작한 작업입니다.")
+            if is_terminal(state) or (
+                action in {"approve", "reject"} and state != RunState.AWAITING_APPROVAL
+            ):
+                raise HTTPException(409, "현재 상태에서는 요청을 처리할 수 없습니다.")
+            if action == "resume" and any(
+                parent != RunState.SUCCEEDED
+                for parent in dependency_states(store, events).values()
+            ):
+                raise HTTPException(409, WAIT_FOR_MERGE)
             active.add(key)
-
-    def prepare(body: StartRequest) -> str:
         try:
-            workflow = load_workflow(Path(body.workflow_path))
+            yield events[0]["payload"].get("plan_id")
+        finally:
+            with guard:
+                active.remove(key)
+
+    def chat_folder(value: str) -> Path:
+        folder = Path(value)
+        if not folder.is_absolute():
+            raise HTTPException(422, "대화 폴더의 절대 경로를 입력해 주세요.")
+        try:
+            folder = folder.resolve(strict=True)
+            if folder.is_dir():
+                return folder
+        except (OSError, ValueError, RuntimeError):
+            pass
+        raise HTTPException(422, "접근할 수 있는 기존 폴더를 선택해 주세요.")
+
+    def check_subscription(kind: billing.AgentName, repo: Path | None) -> None:
+        try:
+            if repo is None:
+                auth = billing.check_auth(kind)
+            else:
+                auth = billing.check_auth(kind, repo)
+            billing.require_subscription(auth)
+        except billing.BillingError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    def project_repo(value: str) -> Path:
+        repo = chat_folder(value)
+        try:
+            root = git(repo, "rev-parse", "--show-toplevel").rstrip("\n")
+        except GitError:
+            root = ""
+        if not root or Path(root).resolve() != repo:
+            raise HTTPException(422, "작업을 맡기려면 Git 저장소 폴더를 골라 주세요.")
+        return repo
+
+    @app.get("/api/project-tests")
+    def get_project_tests(repo: str) -> ProjectTests:
+        root = project_repo(repo)
+        with closing(EventStore(path)) as store:
+            return project_settings(root, store.project_tests(root))
+
+    @app.post("/api/project-tests")
+    def save_project_tests(body: ProjectTestsRequest) -> ProjectTests:
+        root = project_repo(body.repo)
+        if body.command is None and body.setup is not None:
+            raise HTTPException(422, "테스트 없이 준비 명령만 저장할 수 없습니다.")
+        command = parse_command(body.command)
+        setup = parse_command(body.setup)
+        with closing(EventStore(path)) as store:
+            store.save_project_tests(root, command, setup)
+        return project_settings(root, (command, setup))
+
+    def resolve(
+        body: StartRequest, settings: dict[Path, Tests | None] | None = None
+    ) -> Workflow:
+        try:
+            if body.workflow_path is None:
+                if not body.repo or not body.task:
+                    raise HTTPException(422, "작업 폴더와 지시문이 필요합니다.")
+                repo = project_repo(body.repo)
+                if settings is None:
+                    settings = {}
+                if repo not in settings:
+                    with closing(EventStore(path)) as store:
+                        saved = store.project_tests(repo)
+                    if saved is None:
+                        raise HTTPException(409, "테스트 명령을 먼저 정해 주세요.")
+                    command, setup = saved
+                    settings[repo] = (
+                        Tests(command=command, setup=setup, timeout_seconds=600)
+                        if command
+                        else None
+                    )
+                workflow = Workflow(
+                    name="대화 작업", repo=repo, task=body.task, tests=settings[repo]
+                )
+            else:
+                workflow = load_workflow(Path(body.workflow_path))
+                if body.repo is not None and chat_folder(body.repo) != workflow.repo:
+                    raise HTTPException(422, "순서표의 저장소가 대화 폴더와 다릅니다.")
+            if body.agent is not None:
+                workflow = workflow.with_agent(body.agent)
+            if body.task is not None:
+                data = workflow.model_dump()
+                data["task"] = body.task
+                data["title"] = body.title
+                workflow = Workflow.model_validate(data)
         except (OSError, ValueError) as exc:
             raise HTTPException(422, "순서표 경로와 내용을 확인해 주세요.") from exc
         if workflow.billing is billing.BillingMode.SUBSCRIPTION:
-            try:
-                billing.require_subscription(
-                    billing.check_auth(workflow.agent.kind, workflow.repo)
-                )
-            except billing.BillingError as exc:
-                raise HTTPException(409, str(exc)) from exc
+            check_subscription(workflow.agent.kind, workflow.repo)
+        return workflow
+
+    @app.post("/api/chat/compact")
+    def compact(body: ChatRequest) -> CompactReply:
+        repo = chat_folder(body.repo) if body.repo is not None else None
+        check_subscription(body.lead.kind, repo)
+        try:
+            workspace = lead.chat_workspace(path, body.chat_id)
+            return lead.compact(body.lead, body.messages, workspace=workspace)
+        except lead.LeadError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/chat")
+    def chat(body: ChatRequest) -> ChatReply:
+        repo = chat_folder(body.repo) if body.repo is not None else None
+        check_subscription(body.lead.kind, repo)
+        try:
+            workspace = lead.chat_workspace(path, body.chat_id)
+            return lead.propose(repo, body.lead, body.messages, workspace=workspace)
+        except lead.LeadError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    def register(workflows: list[Workflow]) -> list[str]:
         with closing(EventStore(path)) as store, guard:
-            key = store.start_run(
-                workflow.task, workflow.repo, workflow=workflow.model_dump(mode="json")
+            keys = [
+                store.start_run(
+                    flow.task,
+                    flow.repo,
+                    workflow=flow.model_dump(mode="json"),
+                )
+                for flow in workflows
+            ]
+            active.update(keys)
+            return keys
+
+    def prepare_plan(body: PlanRequest) -> dict[str, str]:
+        settings: dict[Path, Tests | None] = {}
+        workflows = {
+            item.id: resolve(
+                StartRequest(
+                    workflow_path=body.workflow_path,
+                    repo=body.repo,
+                    task=item.task,
+                    title=item.title,
+                    agent=item.agent,
+                ),
+                settings,
             )
-            active.add(key)
-            return key
+            for item in body.tasks
+        }
+        parents = {item.id: item.depends_on for item in body.tasks}
+        configs = {k: flow.model_dump(mode="json") for k, flow in workflows.items()}
+        with closing(EventStore(path)) as store, guard:
+            keys = store.start_plan(configs, parents)
+            active.update(key for name, key in keys.items() if not parents[name])
+        return keys
 
     def execute(
-        key: str, action: str, reason: str = "", initial: bool = False
+        loop: asyncio.AbstractEventLoop,
+        key: str,
+        action: str,
+        reason: str = "",
+        initial: bool = False,
     ) -> Result:
-        if not initial:
-            reserve(key)
+        processed = False
         try:
-            with closing(EventStore(path)) as store:
-                state = detail(store, key).state
-                if is_terminal(state) or (
-                    action in {"approve", "reject"}
-                    and state != RunState.AWAITING_APPROVAL
-                ):
-                    raise HTTPException(
-                        409, "현재 상태에서는 요청을 처리할 수 없습니다."
-                    )
+            with (
+                closing(EventStore(path)) as store,
+                reserve(store, key, action, initial) as plan_id,
+            ):
+                processed = True
                 try:
-                    runner(store, key, action, reason)
+                    if plan_id and action == "resume":
+                        with guard:
+                            limit = limits.setdefault(plan_id, Semaphore(2))
+                        with limit:
+                            runner(store, key, action, reason)
+                    else:
+                        runner(store, key, action, reason)
                 except billing.BillingError as exc:
                     raise HTTPException(409, str(exc)) from exc
                 except Exception as exc:
@@ -219,34 +432,85 @@ def create_app(
                     raise HTTPException(409, "실행 처리에 실패했습니다.") from exc
                 return Result(id=key, state=detail(store, key).state)
         finally:
-            with guard:
-                active.remove(key)
+            if initial and not processed:
+                with guard:
+                    active.discard(key)
+            if processed:
+                for child in release_dependents(key):
+                    loop.call_soon_threadsafe(start_background, child)
+
+    def start_background(key):
+        schedule(background(key))
+
+    async def process(key, action, reason="", initial=False):
+        return await asyncio.to_thread(
+            execute, asyncio.get_running_loop(), key, action, reason, initial
+        )
 
     async def background(key):
         try:
-            await asyncio.to_thread(execute, key, "resume", initial=True)
+            await process(key, "resume", initial=True)
         except (HTTPException, sqlite3.Error):
             return
 
-    @app.post("/api/runs")
-    async def start(body: StartRequest) -> Result:
-        key = await asyncio.to_thread(prepare, body)
-        task = asyncio.create_task(background(key))
+    async def run_plan(specs: list[scheduler.TaskSpec], keys: dict[str, str]):
+        loop = asyncio.get_running_loop()
+
+        def run_task(spec: scheduler.TaskSpec) -> scheduler.TaskResult:
+            try:
+                result = execute(loop, keys[spec.id], "resume", initial=True)
+            except (HTTPException, sqlite3.Error):
+                return scheduler.TaskResult(scheduler.TaskOutcome.FAILED)
+            return task_result(result.state)
+
+        plan = await scheduler.run_plan(specs, run_task, max_parallel=2)
+        with guard:
+            # 이미 끝난 실행은 사람이 다시 예약했을 수 있어 미배정분만 해제합니다.
+            for name, status in plan.statuses.items():
+                if status in {
+                    scheduler.TaskStatus.PENDING,
+                    scheduler.TaskStatus.SKIPPED,
+                }:
+                    active.discard(keys[name])
+
+    def schedule(work):
+        task = asyncio.create_task(work)
         tasks.add(task)
         task.add_done_callback(tasks.discard)
+
+    @app.post("/api/plans")
+    async def start_plan(body: PlanRequest) -> PlanStarted:
+        specs = [
+            scheduler.TaskSpec(item.id, item.task, tuple(item.depends_on))
+            for item in body.tasks
+        ]
+        try:
+            scheduler.validate_plan(specs)
+        except ValueError as exc:
+            raise HTTPException(422, "작업 ID와 선행 관계를 확인해 주세요.") from exc
+        keys = await asyncio.to_thread(prepare_plan, body)
+        schedule(run_plan([spec for spec in specs if not spec.depends_on], keys))
+        return PlanStarted(
+            runs=[PlanRun(id=name, run_id=key) for name, key in keys.items()],
+        )
+
+    @app.post("/api/runs")
+    async def start(body: StartRequest) -> Result:
+        (key,) = await asyncio.to_thread(lambda: register([resolve(body)]))
+        schedule(background(key))
         return Result(id=key, state=RunState.CREATED)
 
     @app.post("/api/runs/{key}/approve")
     async def approve(key: str) -> Result:
-        return await asyncio.to_thread(execute, key, "approve")
+        return await process(key, "approve")
 
     @app.post("/api/runs/{key}/reject")
     async def reject(key: str, body: RejectRequest) -> Result:
-        return await asyncio.to_thread(execute, key, "reject", body.reason)
+        return await process(key, "reject", body.reason)
 
     @app.post("/api/runs/{key}/resume")
     async def resume(key: str) -> Result:
-        return await asyncio.to_thread(execute, key, "resume")
+        return await process(key, "resume")
 
     @app.websocket("/ws")
     async def stream(ws: WebSocket):

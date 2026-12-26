@@ -40,13 +40,25 @@ def flow(tmp_path, monkeypatch):
         )
     )
 
-    def fake(prompt, cwd: Path, *, model, timeout, billing, read_only=False):
+    def fake(
+        prompt,
+        cwd: Path,
+        *,
+        model,
+        timeout,
+        billing,
+        read_only=False,
+        allowed_commands=None,
+    ):
         assert cwd != repo and model == "test" and timeout == 13
         if read_only:
+            assert allowed_commands is None and "테스트 명령:" not in prompt
             assert "+new" in prompt
             return AgentResult(
                 AgentStatus.SUCCESS, '{"approved":true,"feedback":"통과"}'
             )
+        assert allowed_commands
+        assert allowed_commands[0].startswith(sys.executable + " -c ")
         (cwd / "a").write_text("new\n")
         (cwd / "b").write_text("added\n")
         return AgentResult(AgentStatus.SUCCESS, "완료", cost_usd=0.12)

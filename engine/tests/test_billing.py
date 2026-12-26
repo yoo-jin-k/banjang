@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from banjang import billing
+from banjang import billing, tools
 from banjang.adapters.claude import agent_env, parse_agent_output
 from banjang.billing import BillingError, BillingMode, parse_status
 from banjang.cli import app
@@ -56,6 +56,8 @@ def test_parse(agent, out, err, code, expected):
 
 
 def test_missing(monkeypatch):
+    monkeypatch.setattr(billing, "find_tool", lambda name, env: "/bin/claude")
+
     def missing(*args, **kwargs):
         raise FileNotFoundError("private-marker")
 
@@ -69,11 +71,13 @@ def test_missing(monkeypatch):
 
 
 def test_doctor_and_status(tmp_path, monkeypatch):
+    monkeypatch.setattr(billing, "find_tool", lambda name, env: f"/bin/{name}")
+
     def fake(args, **kwargs):
         assert billing.KEY_NAMES.isdisjoint(kwargs["env"])
-        if args == ["claude", "auth", "status", "--json"]:
+        if args == ["/bin/claude", "auth", "status", "--json"]:
             return CompletedProcess(args, 0, "private-marker", "")
-        assert args == ["codex", "login", "status"]
+        assert args == ["/bin/codex", "login", "status"]
         message = "Logged in using an API key - private-marker"
         return CompletedProcess(args, 0, "", message)
 
@@ -150,3 +154,23 @@ def test_server_refuses_key_before_registration(tmp_path, flow, monkeypatch):
         assert response.status_code == 409
         assert "구독 모드" in response.json()["error"]["message"]
         assert client.get("/api/runs").json() == []
+
+
+def test_subscription_from_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(tools, "FALLBACK_DIRS", [tmp_path])
+    path = tmp_path / "claude"
+    output = '{"loggedIn":true,"authMethod":"claude.ai"}'
+    path.write_text(f"#!/bin/sh\necho '{output}'\n")
+    path.chmod(0o755)
+    check = billing.check_auth("claude")
+    assert check.method == "subscription"
+    assert check.path == str(path)
+
+
+def test_no_executable(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(tools, "FALLBACK_DIRS", [tmp_path])
+    monkeypatch.setattr(billing, "run_status", lambda *a, **kw: pytest.fail("실행"))
+    check = billing.check_auth("claude")
+    assert check.method == "not_installed" and check.path is None
