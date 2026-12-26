@@ -9,7 +9,6 @@ import {
   Plus,
   MessageSquare,
   PanelRight,
-  CircleUserRound,
   ArrowRight,
   FolderOpen,
   Check,
@@ -39,6 +38,7 @@ import {
 } from './api'
 import { useUI, selectRun, connect } from './store'
 
+import { AgentIcon } from './AgentIcon'
 import { AgentDialog, warnings, useAgentStatus } from './AgentDialog'
 import { activeConversation, useChat } from './chatStore'
 import { Chat, MergeAlert, NextTaskNotice, Reports } from './Chat'
@@ -46,6 +46,7 @@ import { Chat, MergeAlert, NextTaskNotice, Reports } from './Chat'
 import { Badge, labels, date, useNow, workflowAgent } from './RunInfo'
 import { Settings } from './Settings'
 import { Projects } from './Projects'
+import { useBrowser, Preview } from './WorkspaceFiles'
 import { TaskPanel, type Scope } from './TaskPanel'
 
 const Changes = lazy(() => import('./Changes'))
@@ -504,8 +505,8 @@ function Events({ events }: { events: Detail['events'] }) {
 }
 export function Workspace({ api }: { api: Api }) {
   const cache = useQueryClient()
-  const [screen, setScreen] = useState<'대화' | '실행' | '화면' | 'AI 연결'>('대화')
-  const chat = screen === '대화'
+  const [screen, changeScreen] = useState<'대화' | '실행' | '화면' | 'AI 연결'>('대화')
+  const inChat = screen === '대화'
   const settings = screen === '화면' || screen === 'AI 연결'
   const [collapsed, setCollapsed] = useState(false)
   const collapseTrigger = useRef<HTMLButtonElement>(null)
@@ -519,7 +520,7 @@ export function Workspace({ api }: { api: Api }) {
     window.addEventListener('resize', resize)
     return () => window.removeEventListener('resize', resize)
   }, [settings])
-  const { messages, id: chatId } = useChat(activeConversation)
+  const { messages, id: chatId, repo } = useChat(activeConversation)
   const [selection, setSelection] = useState<{ chatId: string; scope: Scope }>()
   if (selection && selection.chatId !== chatId) setSelection(undefined)
   const scope = selection?.scope ?? (messages.some(turn => turn.cards.some(card => card.runId)) ? '이 대화' : '전체')
@@ -556,7 +557,14 @@ export function Workspace({ api }: { api: Api }) {
   }
   const runs = list.data ?? []
   const byId = new Map(runs.map((run) => [run.id, run]))
-  const title = settings ? '설정' : chat ? '대화' : ((current && byId.get(current)?.task) ?? '실행')
+  const browser = useBrowser(api, runs, chatId, repo, inChat ? undefined : current,
+    panel && !settings, () => { if (window.innerWidth < 1200) setPanel(false) })
+  const chat = inChat && !browser.opened
+  function setScreen(next: typeof screen) {
+    browser.close()
+    changeScreen(next)
+  }
+  const title = browser.opened?.path ?? (settings ? '설정' : chat ? '대화' : ((current && byId.get(current)?.task) ?? '실행'))
   const collapseButton = (
     <Button
       size="icon"
@@ -624,6 +632,7 @@ export function Workspace({ api }: { api: Api }) {
             {!settings && !panel && <Button size="icon" variant="ghost" aria-expanded={false}
               aria-label="작업 패널 열기" onClick={() => setPanel(true)}><PanelRight /></Button>}
           </div>
+          {browser.showNotice && <p role="status" className="p-2">{browser.notice}</p>}
           <div hidden={!chat} className="min-h-0 flex-1">
             <Chat
               key={chatId}
@@ -642,7 +651,8 @@ export function Workspace({ api }: { api: Api }) {
             />
           </div>
           <Settings api={api} tab={settings ? screen : null} select={setScreen} />
-          {screen === '실행' && start.error && (
+          {browser.opened && <Preview browser={browser} />}
+          {!browser.opened && screen === '실행' && start.error && (
             <div role="alert" className="flex items-center gap-2 text-failure p-2 border-b">
               <span className="truncate" title={start.error.message}>
                 {start.error.message}
@@ -652,7 +662,7 @@ export function Workspace({ api }: { api: Api }) {
               </Button>
             </div>
           )}
-          {screen === '실행' &&
+          {!browser.opened && screen === '실행' &&
             (list.isPending ? (
               <Loading />
             ) : list.error ? (
@@ -676,8 +686,8 @@ export function Workspace({ api }: { api: Api }) {
             ))}
         </main>
         {!settings && panel && (
-          <TaskPanel api={api} runs={runs} pending={list.isPending} error={list.isError}
-            current={chat ? undefined : current} view={view} close={() => setPanel(false)}
+          <TaskPanel browser={browser} api={api} runs={runs} pending={list.isPending} error={list.isError}
+            current={inChat ? undefined : current} view={view} close={() => setPanel(false)}
             scope={scope} select={scope => setSelection({ chatId, scope })} newRun={newRun}
             refresh={() => {
               void list.refetch()
@@ -728,22 +738,28 @@ function StatusBar({ api, open }: { api?: Api; open?: () => void }) {
         ) : !agents.length ? (
           <span className="text-waiting">인증 방식 확인 필요</span>
         ) : (
-          agents.map(({ agent, method, detail, path }) => (
-            <button onClick={open}
-              key={agent}
-              title={[detail, path].filter(Boolean).join('\n')}
-              className={'min-w-0 truncate hover:underline ' + (
-                method === 'subscription'
-                  ? 'text-muted'
-                  : method === 'unknown'
-                    ? 'text-waiting'
-                    : 'text-failure'
-              )}
-            >
-              <CircleUserRound className="inline mr-1" size={13} />
-              {agent} {method === 'subscription' ? '구독' : warnings[method]}
-            </button>
-          ))
+          agents.map(({ agent, method, detail, path }) => {
+            const warning = method === 'subscription' ? null : warnings[method]
+            const label = agent + ' ' + (warning ?? '구독')
+            return (
+              <button
+                onClick={open}
+                key={agent}
+                aria-label={label}
+                title={[label, detail, path].filter(Boolean).join('\n')}
+                className={'inline-flex min-w-[24px] items-center justify-center gap-1 hover:underline ' + (
+                  method === 'subscription'
+                    ? 'text-muted'
+                    : method === 'unknown'
+                      ? 'text-waiting'
+                      : 'text-failure'
+                )}
+              >
+                <AgentIcon agent={agent} />
+                {warning && <span className="truncate">{warning}</span>}
+              </button>
+            )
+          })
         ))}
       <span className="ml-auto font-mono">포트 {connection?.port ?? '—'}</span>
     </footer>
@@ -762,6 +778,7 @@ export default function App() {
   useEffect(() => {
     if (!connection) return
     const refresh = (id?: string) => {
+      void cache.invalidateQueries({ queryKey: ['workspace'] })
       void cache.invalidateQueries({ queryKey: ['runs'] })
       if (id) {
         void cache.invalidateQueries({ queryKey: ['detail', id] })

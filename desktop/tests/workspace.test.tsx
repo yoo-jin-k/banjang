@@ -6,13 +6,22 @@ import { QueryClientProvider, QueryClient } from '@tanstack/react-query'
 import { afterEach, test, vi, expect } from 'vitest'
 import { restoreTheme } from '../src/renderer/src/theme'
 import { Workspace } from '../src/renderer/src/App'
+import { changeInterval } from '../src/renderer/src/WorkspaceFiles'
 import { createApi } from '../src/renderer/src/api'
-import { activeConversation, newConversation, updateConversation, useChat } from '../src/renderer/src/chatStore'
+import { activeConversation, deleteConversation, newConversation, removeProject, updateConversation, useChat } from '../src/renderer/src/chatStore'
 import { useUI } from '../src/renderer/src/store'
 
 vi.mock('../src/renderer/src/Changes', () => ({
+  FileReader: ({ content }: { content: string }) => <pre>{content}</pre>,
   default: ({ diff }: { diff: string }) => <div>{diff}</div>,
 }))
+
+test('변경이 100개를 넘거나 목록이 잘리면 자동 조회 간격을 늘립니다', () => {
+  expect(changeInterval(100, false)).toBe(3000)
+  expect(changeInterval(101, false)).toBe(15000)
+  expect(changeInterval(1, true)).toBe(15000)
+})
+
 function chatArea() {
   return within(screen.getByRole('region', { name: '총괄 대화' }))
 }
@@ -47,6 +56,7 @@ function setup(
   method: string | (() => string) = 'subscription',
   chat = false,
   projectTests?: (url: URL, init: RequestInit) => Promise<Response>,
+  pendingStatus?: Promise<Response>,
 ) {
   // jsdom에는 모달을 여는 브라우저 동작이 없어 열린 상태만 대체합니다.
   Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
@@ -67,7 +77,7 @@ function setup(
         }))
       }
       if (path === '/api/status')
-        return Promise.resolve(
+        return pendingStatus ?? Promise.resolve(
           Response.json({
             billing_mode: 'subscription',
             agents: [
@@ -224,9 +234,23 @@ test.each([
   ['not_installed', 'claude CLI 미설치, 실행 불가'],
 ])('인증 방식 %s를 상태 막대에 표시한다', async (method, message) => {
   setup(async () => Response.json([]), method)
-  expect((await screen.findByText(message)).closest('footer')).toBeInTheDocument()
-  expect(screen.getByText('codex 구독')).toHaveAttribute('title', '구독 계정\n/bin/codex')
-  if (method !== 'subscription') expect(screen.queryByText('claude 구독')).toBeNull()
+  const claude = await screen.findByRole('button', { name: message })
+  expect(claude.closest('footer')).toBeInTheDocument()
+  expect(claude).toHaveAttribute('title', message)
+  const codex = screen.getByRole('button', { name: 'codex 구독' })
+  expect(codex).toHaveAttribute('title', 'codex 구독\n구독 계정\n/bin/codex')
+  expect(codex.textContent).toBe('')
+  for (const button of [claude, codex]) {
+    expect(button.querySelector('svg')).toHaveAttribute('aria-hidden', 'true')
+  }
+  if (method === 'subscription') {
+    expect(claude.textContent).toBe('')
+  } else {
+    const warning = message.slice('claude '.length)
+    expect(claude.textContent).toBe(warning)
+    expect(within(claude).getByText(warning)).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'claude 구독' })).toBeNull()
+  }
 })
 
 function waitingRun() {
@@ -347,6 +371,7 @@ test.each(['', 'sample-1.2:test'])('로그인된 작업자와 모델 %s을 전�
 function openChat(
   reply: (path: string, init: RequestInit) => Promise<Response>,
   projectTests?: (url: URL, init: RequestInit) => Promise<Response>,
+  pendingStatus?: Promise<Response>,
 ) {
   Object.defineProperty(window, 'banjang', {
     configurable: true,
@@ -364,6 +389,7 @@ function openChat(
     'subscription',
     true,
     projectTests,
+    pendingStatus,
   )
 }
 
@@ -530,7 +556,7 @@ test('저장한 설정과 실행 카드를 복원하고 손상된 값은 무시�
     state: { conversations: [corrupt, original], activeId: corrupt.id },
   }))
   await useChat.persist.rehydrate()
-  expect(useChat.getState()).toEqual({ projects: [original.repo], conversations: [original], activeId: original.id })
+  expect(useChat.getState()).toEqual({ projects: [original.repo], projectAgents: {}, conversations: [original], activeId: original.id })
   useChat.persist.clearStorage()
   localStorage.setItem('banjang-chat', JSON.stringify({ state: corrupt }))
   await useChat.persist.rehydrate()
@@ -1436,10 +1462,15 @@ test('프로젝트 추가를 취소하거나 중복 선택해도 빈 대화와 �
   expect(currentChat().id).toBe(first)
   expect(useChat.getState().projects).toEqual(['/other/sample'])
   await user.click(add)
+  const dialog = within(await screen.findByRole('dialog', { name: '프로젝트 추가' }))
+  await user.selectOptions(dialog.getByLabelText('총괄 AI'), 'codex')
+  await user.selectOptions(dialog.getByLabelText('작업자 AI'), 'opus')
+  await user.click(dialog.getByRole('button', { name: '추가' }))
   await waitFor(() => expect(currentChat()).toMatchObject({ ...preferences, repo: '/work/sample', path: '' }))
   const empty = currentChat().id
   await user.click(add)
   await waitFor(() => expect(add).toBeEnabled())
+  expect(screen.queryByRole('dialog', { name: '프로젝트 추가' })).toBeNull()
   expect(currentChat().id).toBe(empty)
   expect(useChat.getState().conversations).toHaveLength(2)
   choose.mockRestore()
@@ -1540,8 +1571,12 @@ test('에이전트 요약은 최신 20개부터 읽고 끝난 실행은 더 보�
   await panel.findByText('요약 0')
   panel.getByRole('tab', { name: '에이전트' }).focus()
   await user.keyboard('{ArrowRight}')
+  expect(panel.getByRole('tab', { name: '파일' })).toHaveFocus()
+  await user.keyboard('{ArrowRight}')
+  expect(panel.getByRole('tab', { name: '변경' })).toHaveFocus()
+  await user.keyboard('{ArrowRight}')
   expect(panel.getByRole('tab', { name: '검사' })).toHaveFocus()
-  await user.keyboard('{ArrowLeft}')
+  await user.keyboard('{ArrowLeft}{ArrowLeft}{ArrowLeft}')
   expect(panel.getByRole('tab', { name: '에이전트' })).toHaveFocus()
   expect(panel.getByText('요약 20')).toBeVisible()
   expect(reads).toHaveBeenCalledTimes(21)
@@ -1659,7 +1694,7 @@ test.each([
   ['unknown', '확인 필요'],
 ])('하단에서 AI 연결을 열어 %s 상태를 확인합니다', async (method, label) => {
   const user = setup(async path => Response.json(path.endsWith('/login') ? { state: 'idle' } : []), method)
-  await user.click(await screen.findByText('codex 구독'))
+  await user.click(await screen.findByRole('button', { name: 'codex 구독' }))
   expect(screen.getByRole('tab', { name: 'AI 연결' })).toHaveAttribute('aria-selected', 'true')
   const card = within(screen.getByRole('region', { name: 'Claude' }))
   expect(card.getByText(label)).toBeVisible()
@@ -1674,12 +1709,12 @@ test.each(['cancelled', 'failed', 'timed_out', 'succeeded'])('브라우저 로�
     if (init.method === 'POST') state = path.endsWith('/cancel') ? 'cancelled' : 'running'
     return Response.json({ agent: 'claude', state, message: state === 'running' ? '브라우저에서 로그인해 주세요.' : state })
   }, () => state === 'succeeded' ? 'subscription' : 'not_logged_in')
-  await user.click(await screen.findByText('codex 구독'))
+  await user.click(await screen.findByRole('button', { name: 'codex 구독' }))
   await waitFor(() => expect(screen.getByText('로그인하기')).toBeEnabled())
   await user.click(screen.getByText('로그인하기'))
   await screen.findByText('브라우저에서 로그인해 주세요.')
   await user.click(screen.getByRole('button', { name: '대화로 돌아가기' }))
-  await user.click(await screen.findByText('codex 구독'))
+  await user.click(await screen.findByRole('button', { name: 'codex 구독' }))
   const card = within(screen.getByRole('region', { name: 'Claude' }))
   if (outcome === 'cancelled') {
     await user.click(await card.findByText('취소'))
@@ -1699,7 +1734,7 @@ test('인증 조회가 실패하면 하단과 설정에서 다시 확인할 수 
   const retry = await screen.findByText('다시 시도 (인증 조회 실패)')
   unavailable = false
   await user.click(retry)
-  const entry = await screen.findByText('codex 구독')
+  const entry = await screen.findByRole('button', { name: 'codex 구독' })
   unavailable = true
   await user.click(entry)
   const card = within(screen.getByRole('region', { name: 'Claude' }))
@@ -1707,4 +1742,273 @@ test('인증 조회가 실패하면 하단과 설정에서 다시 확인할 수 
   unavailable = false
   await user.click(card.getByText('다시 확인'))
   expect(await card.findByText('연결됨')).toBeVisible()
+})
+
+test('파일 탭을 열어야 목록을 읽고 폴더와 검색을 거쳐 본 뒤 초안을 유지한다', async () => {
+  updateConversation(currentChat().id, { repo: '/work/sample' })
+  const requests = vi.fn()
+  const user = setup(async path => {
+    if (!path.startsWith('/api/workspace/')) return Response.json([])
+    requests(path)
+    return Response.json(path.endsWith('/files')
+      ? { files: ['src/화면.ts', 'other.txt'], branch: 'main', truncated: false }
+      : { content: '파일 본문', branch: 'main', reason: null })
+  }, 'subscription', true)
+  await user.type(screen.getByLabelText('메시지'), '작성 중')
+  const panel = await openPanel(user)
+  expect(requests).not.toHaveBeenCalled()
+  await user.click(panel.getByRole('tab', { name: '파일' }))
+  const folder = await panel.findByRole('button', { name: 'src' })
+  expect(folder).toHaveAttribute('aria-expanded', 'false')
+  expect(panel.queryByText('화면.ts')).toBeNull()
+  await user.click(folder)
+  expect(panel.getByText('화면.ts')).toBeVisible()
+  await user.type(panel.getByLabelText('파일 검색'), '화면')
+  expect(panel.queryByText('other.txt')).toBeNull()
+  await user.click(panel.getByText('화면.ts'))
+  expect(await screen.findByText('파일 본문')).toBeVisible()
+  expect(screen.getByText('src/화면.ts')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: '대화로 돌아가기' }))
+  expect(screen.getByLabelText('메시지')).toHaveValue('작성 중')
+  expect(requests).not.toHaveBeenCalledWith('/api/workspace/changes')
+})
+
+test('줄 수가 없는 변경은 파일 형식을 단정하지 않는다', async () => {
+  updateConversation(currentChat().id, { repo: '/work/sample' })
+  const user = setup(async path => {
+    if (!path.endsWith('/changes')) return Response.json([])
+    return Response.json({ branch: 'main', truncated: false, changes: [
+      { path: 'large', status: 'added', additions: null, deletions: null, old_path: null },
+    ] })
+  }, 'subscription', true)
+  const panel = await openPanel(user)
+  await user.click(panel.getByRole('tab', { name: '변경' }))
+  expect(await panel.findByText(/줄 수 표시 안 함/)).toBeVisible()
+})
+
+test('변경 목록 오류를 다시 시도하고 요약에서 변경 구간을 연다', async () => {
+  updateConversation(currentChat().id, { repo: '/work/sample' })
+  let tries = 0
+  const user = setup(async path => {
+    if (path.endsWith('/changes')) {
+      if (!tries++) return Response.json({ error: { message: '조회 실패' } }, { status: 422 })
+      return Response.json({ branch: 'main', truncated: false, changes: [
+        { path: 'one', status: 'modified', additions: 40, deletions: 5, old_path: null },
+      ] })
+    }
+    if (path.endsWith('/diff')) return Response.json({ content: '수정한 줄', branch: 'main' })
+    return Response.json([])
+  }, 'subscription', true)
+  const panel = await openPanel(user)
+  await user.click(panel.getByRole('tab', { name: '변경' }))
+  await user.click(await panel.findByText('다시 시도'))
+  expect(await panel.findByText('파일 1개, +40 -5')).toBeVisible()
+  await user.click(panel.getByText('one'))
+  expect(await screen.findByText('수정한 줄')).toBeVisible()
+})
+
+test('실행의 작업 폴더를 기본으로 보고 정리되면 원본으로 돌아간다', async () => {
+  let removed = false
+  const user = setup(async path => {
+    if (path === '/api/runs') return Response.json([run])
+    if (path.endsWith('/changes')) {
+      if (removed) {
+        removed = false
+        return Response.json({ error: { message: '폴더 정리' } }, { status: 409 })
+      }
+      return Response.json({ branch: 'main', changes: [], truncated: false })
+    }
+    return Response.json({ run, state: 'implementing', attempt: 1,
+      events: [{ seq: 1, type: 'worktree_created', payload: {}, created_at: run.created_at }] })
+  })
+  const panel = await openPanel(user)
+  await user.click(panel.getByRole('tab', { name: '변경' }))
+  await panel.findByText('변경된 파일이 없습니다.')
+  const select = panel.getByLabelText('보는 곳')
+  expect(select).toHaveValue(run.id)
+  await user.selectOptions(select, '프로젝트 원본')
+  expect(select).toHaveValue('')
+  await panel.findByText('변경된 파일이 없습니다.')
+  removed = true
+  await user.selectOptions(select, run.id)
+  expect(await panel.findByText(/원본으로 돌아왔습니다/)).toBeVisible()
+  expect(select).toHaveValue('')
+})
+
+async function addProject(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole('button', { name: '프로젝트 추가' }))
+  return within(await screen.findByRole('dialog', { name: '프로젝트 추가' }))
+}
+
+test('새 프로젝트 설정은 취소하거나 Esc로 닫으면 저장하지 않고 추가 버튼으로 돌아갑니다', async () => {
+  const before = useChat.getState()
+  const save = vi.fn()
+  const user = openChat(async () => Response.json({}), async (_, init) => {
+    if (init.method === 'POST') save()
+    return Response.json(unsetTests)
+  })
+  for (const escape of [false, true]) {
+    const dialog = await addProject(user)
+    await dialog.findByText(/저장소에서 찾은 제안/)
+    await user.selectOptions(dialog.getByLabelText('총괄 AI'), 'haiku')
+    if (escape) fireEvent(screen.getByRole('dialog'), new Event('cancel', { cancelable: true }))
+    else await user.click(dialog.getByText('취소'))
+    expect(screen.getByRole('button', { name: '프로젝트 추가' })).toHaveFocus()
+    expect(useChat.getState()).toEqual(before)
+    expect(save).not.toHaveBeenCalled()
+  }
+})
+
+test('설정 저장 실패 시 입력을 보존하고 성공한 프로젝트의 기본 AI는 대화 변경과 재시작 후에도 유지합니다', async () => {
+  const saves = vi.fn()
+  const user = openChat(async () => Response.json({}), async (_, init) => {
+    if (init.method === 'GET') return Response.json(unsetTests)
+    const body = JSON.parse(String(init.body))
+    saves(body)
+    if (saves.mock.calls.length === 1)
+      return Response.json({ error: { message: '저장 실패' } }, { status: 422 })
+    return Response.json({ ...body, configured: true, suggestion: null })
+  })
+  const dialog = await addProject(user)
+  const command = await dialog.findByLabelText('테스트 명령 (선택)')
+  expect(command).toHaveValue('npm test')
+  expect(dialog.getByLabelText('총괄 AI')).toHaveValue('sonnet')
+  await user.selectOptions(dialog.getByLabelText('총괄 AI'), 'opus')
+  await user.selectOptions(dialog.getByLabelText('작업자 AI'), 'codex')
+  await user.clear(command)
+  expect(dialog.getByText('추가')).toBeDisabled()
+  expect(dialog.getByRole('alert')).toHaveTextContent('테스트 명령')
+  await user.type(command, 'npm run check')
+  await user.click(dialog.getByText('추가'))
+  await dialog.findByText(/저장 실패/)
+  expect(command).toHaveValue('npm run check')
+  expect(useChat.getState().projects).toEqual([])
+  await user.click(dialog.getByText('추가'))
+  const defaults = { lead: { kind: 'claude', model: 'opus' }, worker: { kind: 'codex' } }
+  await waitFor(() => expect(currentChat()).toMatchObject({ repo: '/work/sample', ...defaults }))
+  expect(saves).toHaveBeenLastCalledWith({ repo: '/work/sample', command: 'npm run check', setup: 'npm ci' })
+  cleanup()
+  const id = currentChat().id
+  updateConversation(id, {
+    lead: { kind: 'codex' }, worker: { kind: 'claude', model: 'haiku' },
+    auto: false, messages: [{ role: 'user', text: '첫 작업', cards: [] }],
+  }, true)
+  await useChat.persist.rehydrate()
+  newConversation('/work/sample')
+  expect(currentChat()).toMatchObject({ ...defaults, auto: false, messages: [] })
+  deleteConversation(id)
+  deleteConversation(currentChat().id)
+  expect(useChat.getState().projectAgents['/work/sample']).toEqual(defaults)
+  removeProject('/work/sample')
+  expect(useChat.getState().projectAgents).toEqual({})
+})
+
+test('폴더를 바꾸면 이전 입력은 사라지고 저장된 테스트를 비워도 저장 요청을 보내지 않습니다', async () => {
+  const saves = vi.fn()
+  const user = openChat(async () => Response.json({}), async (url, init) => {
+    if (init.method === 'POST') saves()
+    const repo = url.searchParams.get('repo')
+    return Response.json(repo === '/next'
+      ? { repo, configured: true, command: 'pytest', setup: null, suggestion: null }
+      : unsetTests)
+  })
+  const dialog = await addProject(user)
+  await user.type(await dialog.findByLabelText('테스트 명령 (선택)'), ' old')
+  vi.spyOn(window.banjang, 'chooseFolder').mockResolvedValueOnce('/next')
+  await user.click(dialog.getByText('바꾸기'))
+  const next = await screen.findByDisplayValue('pytest')
+  expect(screen.getByLabelText('준비 명령 (선택)')).toHaveValue('')
+  expect(screen.getByText(/저장된 설정을 유지합니다/)).toBeVisible()
+  await user.clear(next)
+  await user.click(screen.getByRole('button', { name: '추가' }))
+  await waitFor(() => expect(currentChat().repo).toBe('/next'))
+  expect(useChat.getState().projects).toEqual(['/next'])
+  expect(saves).not.toHaveBeenCalled()
+})
+
+test('Git 저장소가 아니면 대화만 가능하다고 안내하고 추가합니다', async () => {
+  const user = openChat(async () => Response.json({}), async () =>
+    Response.json({ error: { message: 'Git 저장소 폴더를 골라 주세요.' } }, { status: 422 }))
+  const dialog = await addProject(user)
+  await dialog.findByText(/대화만 할 수 있습니다/)
+  expect(dialog.queryByText(/기준 브랜치/)).toBeNull()
+  expect(dialog.queryByRole('textbox')).toBeNull()
+  await user.click(dialog.getByText('추가'))
+  await waitFor(() => expect(currentChat().repo).toBe('/work/sample'))
+})
+
+test('기본 AI가 없거나 잘못된 기존 기록에서도 프로젝트와 대화를 복원합니다', async () => {
+  updateConversation(currentChat().id, { repo: '/old', lead: { kind: 'codex' } })
+  const { projects, conversations, activeId } = useChat.getState()
+  for (const projectAgents of [undefined, { '/old': { lead: null, worker: 1 } }]) {
+    const state = { projects, conversations, activeId, projectAgents }
+    localStorage.setItem('banjang-chats', JSON.stringify({ state, version: 0 }))
+    await useChat.persist.rehydrate()
+    expect(useChat.getState()).toMatchObject({ projects, activeId, projectAgents: {} })
+    expect(currentChat()).toMatchObject({ repo: '/old', lead: { kind: 'codex' } })
+  }
+})
+
+test('조회 실패 후 재시도하며 저장 중에는 중복 제출과 Esc 닫기를 막습니다', async () => {
+  let reads = 0
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const save = vi.fn()
+  const user = openChat(async () => Response.json({}), async (_, init) => {
+    if (init.method === 'POST') {
+      save()
+      return pending
+    }
+    if (++reads === 1) return Response.json({ error: { message: '조회 실패' } }, { status: 500 })
+    return Response.json(unsetTests)
+  })
+  const dialog = await addProject(user)
+  await dialog.findByText(/조회 실패/)
+  expect(dialog.getByText('추가')).toBeEnabled()
+  await user.click(dialog.getByText('다시 시도'))
+  await dialog.findByDisplayValue('npm test')
+  const modal = screen.getByRole('dialog', { name: '프로젝트 추가' })
+  await user.click(dialog.getByText('추가'))
+  await dialog.findByText('저장 중…')
+  expect(dialog.getByText('취소')).toBeDisabled()
+  fireEvent.submit(modal.querySelector('form')!)
+  fireEvent(modal, new Event('cancel', { cancelable: true }))
+  expect(modal).toBeVisible()
+  expect(useChat.getState().projects).toEqual([])
+  finish(Response.json({ ...unsetTests, configured: true, command: 'npm test', setup: 'npm ci', suggestion: null }))
+  await waitFor(() => expect(currentChat().repo).toBe('/work/sample'))
+  expect(save).toHaveBeenCalledTimes(1)
+  await waitFor(() => expect(screen.getByLabelText('메시지')).toHaveFocus())
+})
+
+test('로그인 확인 중에도 프로젝트 추가 후 Enter를 누르면 폴더 선택창이 다시 열리지 않습니다', async () => {
+  const user = openChat(async () => Response.json({}), undefined, new Promise<Response>(() => undefined))
+  const choose = vi.spyOn(window.banjang, 'chooseFolder')
+  const dialog = await addProject(user)
+  await waitFor(() => expect(dialog.getByText('추가')).toBeEnabled())
+  await user.click(dialog.getByText('추가'))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(screen.getByText('총괄의 로그인을 확인하고 있습니다.')).toBeVisible()
+  expect(screen.getByLabelText('메시지')).toHaveFocus()
+  await user.keyboard('{Enter}')
+  expect(choose).toHaveBeenCalledTimes(1)
+})
+
+test('조회 중 기존 프로젝트로 바꾸면 이전 응답이 도착해도 창을 다시 열지 않습니다', async () => {
+  newConversation('/existing')
+  const existing = currentChat().id
+  newConversation('')
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const user = openChat(async () => Response.json({}), async url =>
+    url.searchParams.get('repo') === '/work/sample' ? pending : Response.json(unsetTests))
+  const dialog = await addProject(user)
+  expect(dialog.getByText('추가')).toBeDisabled()
+  vi.spyOn(window.banjang, 'chooseFolder').mockResolvedValueOnce('/existing')
+  await user.click(dialog.getByText('바꾸기'))
+  await waitFor(() => expect(currentChat().id).toBe(existing))
+  await waitFor(() => expect(screen.getByLabelText('메시지')).toHaveFocus())
+  finish(Response.json(unsetTests))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(useChat.getState().projects).toEqual(['/existing'])
 })

@@ -376,6 +376,8 @@ export function Chat({
   const [draft, setDraft] = useState('')
   const input = useRef<HTMLTextAreaElement>(null)
   const log = useRef<HTMLDivElement>(null)
+  const savedScroll = useRef<number | null>(null)
+  const wasVisible = useRef(visible)
   const cache = useQueryClient()
   const status = useAgentStatus(api)
   const available = (choice: AgentChoice) =>
@@ -465,7 +467,12 @@ export function Chat({
   )
   const hasPendingCards = messages.some((turn) => turn.cards.some((card) => !card.runId))
   useEffect(() => {
-    if (visible && log.current) log.current.scrollTop = log.current.scrollHeight
+    if (visible && log.current) {
+      log.current.scrollTop = !wasVisible.current && savedScroll.current !== null
+        ? savedScroll.current : log.current.scrollHeight
+      savedScroll.current = log.current.scrollTop
+    }
+    wasVisible.current = visible
   }, [visible, messages.length, sending, contextStart, summary])
   useEffect(() => {
     if (visible && !blocked) input.current?.focus()
@@ -502,7 +509,9 @@ export function Chat({
           대화를 저장하지 못했습니다. 다시 열면 실행 ID가 누락될 수 있으니 실행 목록을 확인하세요.
         </p>
       )}
-      <div ref={log} className="flex-1 min-h-0 overflow-y-auto px-6 py-8">
+      <div ref={log} onScroll={event => {
+        if (visible) savedScroll.current = event.currentTarget.scrollTop
+      }} className="flex-1 min-h-0 overflow-y-auto px-6 py-8">
         <div className="mx-auto max-w-[760px] space-y-5">
           {!messages.length && (
             <div className="py-12 text-center space-y-2">
@@ -677,6 +686,7 @@ export function Chat({
         <div className="mx-auto max-w-[760px]">
           <div className="rounded-xl border bg-panel p-3 focus-within:border-primary">
             <textarea
+              id="chat-message"
               aria-label="메시지"
               ref={input}
               rows={2}

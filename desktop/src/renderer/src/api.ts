@@ -1,5 +1,20 @@
 import type { Connection, ProposedTask, Usage } from '../../shared'
 
+export type Change = {
+  path: string
+  old_path: string | null
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'conflicted'
+  additions: number | null
+  deletions: number | null
+}
+type TextResult = { branch: string; content: string | null; reason: 'too_large' | 'binary' | 'invalid_utf8' | null }
+type Resources = {
+  files: { branch: string; files: string[]; truncated: boolean }
+  changes: { branch: string; changes: Change[]; truncated: boolean }
+  file: TextResult
+  diff: TextResult
+}
+
 export type State =
   | 'created'
   | 'implementing'
@@ -86,6 +101,11 @@ export function createApi({ port, token }: Connection) {
   }
   const route = (id: string) => '/runs/' + encodeURIComponent(id)
   return {
+    workspace: <K extends keyof Resources>(kind: K, repo: string, id: string, path?: string) => {
+      const params = new URLSearchParams(id ? { run_id: id } : { repo })
+      if (path !== undefined) params.set('path', path)
+      return request<Resources[K]>('/workspace/' + kind + '?' + params)
+    },
     projectTests: (repo: string) =>
       request<ProjectTests>('/project-tests?repo=' + encodeURIComponent(repo)),
     saveProjectTests: (repo: string, commands: TestCommands) =>

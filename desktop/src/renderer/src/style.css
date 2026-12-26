@@ -119,6 +119,13 @@ html[data-theme="dark"] {
   .run[aria-pressed='true'] {
     @apply border-primary bg-raised font-semibold;
   }
+  .run:focus-visible {
+    outline-width: 1px;
+    outline-offset: -1px;
+  }
+  .run:focus-visible .run-title {
+    text-decoration: underline;
+  }
   .tab {
     @apply h-8 px-3 rounded-full border border-transparent text-muted hover:border-line hover:text-ink hover:bg-raised;
   }

@@ -1,7 +1,8 @@
+import { BrowserPanel, type BrowserState } from './WorkspaceFiles'
 import { runDetailQuery } from './runDetailQuery'
 import { useState, type KeyboardEvent, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Bot, ListChecks, PanelRight, RefreshCw } from 'lucide-react'
+import { Bot, Files, GitCompare, ListChecks, PanelRight, RefreshCw } from 'lucide-react'
 import { Button } from './components/ui/button'
 import { activeConversation, useChat, type Card } from './chatStore'
 import { dependencies, type Api, type Run } from './api'
@@ -10,10 +11,11 @@ import { Checks } from './Checks'
 
 const scopes = ['이 대화', '프로젝트', '전체'] as const
 export type Scope = typeof scopes[number]
-const tabs = [['에이전트', Bot], ['검사', ListChecks]] as const
+const tabs = [['에이전트', Bot], ['파일', Files], ['변경', GitCompare], ['검사', ListChecks]] as const
 
 type Props = {
   api: Api
+  browser: BrowserState
   runs: Run[]
   current?: string
   scope: Scope
@@ -38,7 +40,7 @@ function move(event: KeyboardEvent<HTMLDivElement>) {
 }
 
 export function TaskPanel(props: Props) {
-  const [tab, setTab] = useState(0)
+  const { tab, setTab } = props.browser
   const [search, setSearch] = useState('')
   const state = useChat()
   const chat = activeConversation(state)
@@ -98,7 +100,7 @@ export function TaskPanel(props: Props) {
               : scope === '프로젝트' && !chat.repo ? '대화 폴더를 선택하세요.' : '아직 실행한 작업이 없습니다.'}</p>}
           <AgentList key={JSON.stringify([chat.id, chat.repo, scope, query])}
             {...props} runs={matches} cards={cards} />
-        </> : <Checks api={api} repo={repo} ids={current ? [current] : [...ids]} />}
+        </> : tab !== 3 ? <BrowserPanel browser={props.browser} cards={cards} /> : <Checks api={api} repo={repo} ids={current ? [current] : [...ids]} />}
       </div>
     </aside>
   )

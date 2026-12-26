@@ -27,7 +27,13 @@ type Content = {
 }
 export const defaultAgent: AgentChoice = { kind: 'claude', model: 'sonnet' }
 export type Conversation = Content & { id: string; title: string; createdAt: string; updatedAt: string }
-type History = { projects: string[]; conversations: Conversation[]; activeId: string }
+export type ProjectAgents = Pick<Content, 'lead' | 'worker'>
+type History = {
+  projectAgents: Record<string, ProjectAgents>
+  projects: string[]
+  conversations: Conversation[]
+  activeId: string
+}
 
 function titleOf(messages: Turn[]) {
   const line = messages[0]?.text.split(/\r|\n/, 1)[0]
@@ -44,7 +50,7 @@ function createConversation({
   }
 }
 
-function history(items: Conversation[], selected?: string, saved?: unknown): History {
+function history(items: Conversation[], selected?: string, saved?: unknown): Omit<History, 'projectAgents'> {
   const conversations = items.length
     ? items.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 50)
     : [createConversation()]
@@ -162,7 +168,14 @@ function restoreHistory(value: unknown) {
       })
     }
   }
-  return history(valid, data?.activeId, data?.projects)
+  const restored = history(valid, data?.activeId, data?.projects)
+  const projectAgents: History['projectAgents'] = {}
+  for (const repo of restored.projects) {
+    const pair = data?.projectAgents?.[repo]
+    if (pair && validAgent(pair.lead) && validAgent(pair.worker))
+      projectAgents[repo] = { lead: pair.lead, worker: pair.worker }
+  }
+  return { ...restored, projectAgents }
 }
 
 const legacyKey = 'banjang-chat'
@@ -202,7 +215,7 @@ const storage = createJSONStorage<History>(() => ({
 }))
 
 export const useChat = create<History>()(
-  persist(() => history([]), {
+  persist((): History => ({ ...history([]), projectAgents: {} }), {
     name: 'banjang-chats',
     storage,
     merge: restoreHistory,
@@ -213,7 +226,7 @@ export function activeConversation(state: History) {
   return state.conversations.find((item) => item.id === state.activeId)!
 }
 
-export function newConversation(repo = activeConversation(useChat.getState()).repo) {
+export function newConversation(repo = activeConversation(useChat.getState()).repo, defaults?: ProjectAgents) {
   const state = useChat.getState()
   const current = activeConversation(state)
   const empty = state.conversations.find((item) => item.repo === repo && !item.messages.length)
@@ -222,15 +235,20 @@ export function newConversation(repo = activeConversation(useChat.getState()).re
     return
   }
   const next = createConversation({
-    ...current, repo, path: current.repo === repo ? current.path : '', messages: [],
+    ...current, ...(defaults ?? state.projectAgents[repo]), repo, path: current.repo === repo ? current.path : '', messages: [],
   })
-  useChat.setState(history([next, ...state.conversations], next.id, state.projects))
+  useChat.setState({
+    ...history([next, ...state.conversations], next.id, state.projects),
+    projectAgents: defaults ? { ...state.projectAgents, [repo]: defaults } : state.projectAgents,
+  })
 }
 
 export function removeProject(repo: string) {
-  const { projects, conversations } = useChat.getState()
-  if (!conversations.some((item) => item.repo === repo))
-    useChat.setState({ projects: projects.filter((path) => path !== repo) })
+  const state = useChat.getState()
+  if (state.conversations.some((item) => item.repo === repo)) return
+  const projectAgents = { ...state.projectAgents }
+  delete projectAgents[repo]
+  useChat.setState({ projects: state.projects.filter((path) => path !== repo), projectAgents })
 }
 
 export function deleteConversation(id: string) {

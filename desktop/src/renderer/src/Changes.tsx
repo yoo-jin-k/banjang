@@ -1,6 +1,6 @@
 import { useTheme } from './theme'
 import { useState } from 'react'
-import { DiffEditor, loader } from '@monaco-editor/react'
+import Editor, { DiffEditor, loader } from '@monaco-editor/react'
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.api'
 import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker'
 import { sections } from './patch'
@@ -61,4 +61,13 @@ export default function Changes({ diff }: { diff: string }) {
       </details>
     </>
   )
+}
+
+export function FileReader({ content }: { content: string }) {
+  const theme = useTheme()
+  return <Editor theme={theme === 'dark' ? 'vs-dark' : 'vs'} height="calc(100vh - 180px)"
+    value={content} loading="파일 준비 중…" options={{
+      readOnly: true, domReadOnly: true, lineNumbers: 'on', automaticLayout: true,
+      minimap: { enabled: false }, links: false, scrollBeyondLastLine: false,
+    }} />
 }
