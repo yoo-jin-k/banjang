@@ -1,13 +1,40 @@
+export type ProposedTask = { id: string; depends_on?: string[]; task: string; title?: string | null }
+
 export interface Connection {
   port: number
   token: string
 }
+export type Theme = 'light' | 'dark'
 export interface Bridge {
+  setTheme: (theme: Theme) => Promise<void>
+  openFile: (chatId: string, path: string) => Promise<void>
+  revealFile: (chatId: string, path: string) => Promise<void>
+  readSvg: (chatId: string, path: string) => Promise<string>
+  saveSvg: (svg: string) => Promise<void>
   connection: () => Promise<Connection>
+  chooseFolder: () => Promise<string | null>
   chooseWorkflow: () => Promise<string | null>
 }
 declare global {
   interface Window {
     banjang: Bridge
   }
+}
+
+export const chatIdPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+export const inlineSvgLimit = 200 * 1024
+
+export function validChatPath(path: string) {
+  return typeof path === 'string' && !/[\\:]/.test(path) && !path.includes('\0') &&
+    path.split('/').every((part) => part.length > 0 && !part.startsWith('.'))
+}
+
+export type Usage = {
+  agents: {
+    agent: 'claude' | 'codex'
+    ok: boolean
+    detail: string | null
+    windows: { label: string; used_percent: number; resets_at: string | null }[]
+    checked_at: string
+  }[]
 }

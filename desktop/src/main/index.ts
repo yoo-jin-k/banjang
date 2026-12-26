@@ -7,11 +7,14 @@ import {
   net,
   protocol,
   session,
+  shell,
   type IpcMainInvokeEvent,
 } from 'electron'
 import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { launchEngine } from './engine'
+import { open, writeFile } from 'node:fs/promises'
+import { inlineSvgLimit } from '../shared'
+import { launchEngine, databasePath, chatFilePath } from './engine'
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -50,7 +53,7 @@ app
     session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) =>
       callback(false),
     )
-    nativeTheme.themeSource = 'dark'
+    nativeTheme.themeSource = 'light'
     const win = new BrowserWindow({
       width: 1240,
       height: 820,
@@ -76,11 +79,53 @@ app
       )
         throw new Error('허용되지 않은 화면입니다.')
     }
-    const start = () =>
-      launchEngine(
-        process.env.BANJANG_ENGINE_DIR || resolve(__dirname, '../../../engine'),
-        process.env.BANJANG_DB_PATH,
-      )
+    const cwd = process.env.BANJANG_ENGINE_DIR || resolve(__dirname, '../../../engine')
+    const db = databasePath(cwd, process.env.BANJANG_DB_PATH)
+    const start = () => launchEngine(cwd, db)
+    ipcMain.handle('theme:set', (e, theme: unknown) => {
+      verify(e)
+      if (theme !== 'light' && theme !== 'dark') throw new Error('화면 모드를 확인해 주세요.')
+      nativeTheme.themeSource = theme
+    })
+    ipcMain.handle('chat:open', async (e, id, path) => {
+      verify(e)
+      const error = await shell.openPath(await chatFilePath(db, id, path))
+      if (error) throw new Error(error)
+    })
+    ipcMain.handle('chat:reveal', async (e, id, path) => {
+      verify(e)
+      shell.showItemInFolder(await chatFilePath(db, id, path))
+    })
+    ipcMain.handle('chat:read-svg', async (e, id, path) => {
+      verify(e)
+      const file = await chatFilePath(db, id, path)
+      if (!/\.svg$/i.test(file) || !/\.svg$/i.test(path)) throw new Error('SVG 파일만 표시합니다.')
+      const handle = await open(file, 'r')
+      try {
+        const limit = 1024 * 1024
+        if ((await handle.stat()).size > limit) throw new Error('1MB를 초과했습니다.')
+        const buffer = Buffer.alloc(limit + 1)
+        let offset = 0
+        while (offset <= limit) {
+          const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, null)
+          if (!bytesRead) return buffer.toString('utf8', 0, offset)
+          offset += bytesRead
+        }
+        throw new Error('1MB를 초과했습니다.')
+      } finally {
+        await handle.close()
+      }
+    })
+    ipcMain.handle('chat:save-svg', async (e, svg) => {
+      verify(e)
+      if (typeof svg !== 'string' || Buffer.byteLength(svg) > inlineSvgLimit ||
+          !/^<svg\b[\s\S]*<\/svg>$/i.test(svg)) throw new Error('잘못된 SVG입니다.')
+      const selection = await dialog.showSaveDialog(win, {
+        defaultPath: 'image.svg',
+        filters: [{ name: 'SVG', extensions: ['svg'] }],
+      })
+      if (!selection.canceled && selection.filePath) await writeFile(selection.filePath, svg)
+    })
     engine = start()
     ipcMain.handle('engine:connection', async (e) => {
       verify(e)
@@ -93,6 +138,14 @@ app
         if (engine === current) engine = undefined
         throw error
       }
+    })
+    ipcMain.handle('folder:choose', async (e) => {
+      verify(e)
+      const choice = await dialog.showOpenDialog(win, {
+        title: '폴더 고르기',
+        properties: ['openDirectory'],
+      })
+      return choice.canceled ? null : (choice.filePaths[0] ?? null)
     })
     ipcMain.handle('workflow:choose', async (e) => {
       verify(e)

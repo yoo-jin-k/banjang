@@ -1,3 +1,4 @@
+import { useTheme } from './theme'
 import { useState } from 'react'
 import { DiffEditor, loader } from '@monaco-editor/react'
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.api'
@@ -7,6 +8,7 @@ import { sections } from './patch'
 self.MonacoEnvironment = { getWorker: () => new EditorWorker() }
 loader.config({ monaco })
 export default function Changes({ diff }: { diff: string }) {
+  const theme = useTheme()
   const files = sections(diff)
   const [index, setIndex] = useState(0)
   const current = files[index] ?? files[0]
@@ -17,7 +19,7 @@ export default function Changes({ diff }: { diff: string }) {
         <>
           <div className="flex items-center justify-between gap-3 mb-3">
             <select
-              className="min-w-0 flex-1 rounded-md border bg-raised font-mono h-8 px-2"
+              className="min-w-0 flex-1 rounded-full border bg-panel font-mono h-8 px-2"
               aria-label="선택할 변경 파일"
               value={index}
               onChange={(e) => setIndex(Number(e.target.value))}
@@ -32,8 +34,8 @@ export default function Changes({ diff }: { diff: string }) {
           </div>
           <DiffEditor
             key={index}
-            theme="vs-dark"
-            height="max(200px, calc(100vh - 288px))"
+            theme={theme === 'dark' ? 'vs-dark' : 'vs'}
+            height="max(200px, calc(100vh - 328px))"
             loading="변경 내용 준비 중…"
             original={current.left}
             modified={current.right}
@@ -55,7 +57,7 @@ export default function Changes({ diff }: { diff: string }) {
       )}
       <details open={!current} className="mt-3">
         <summary>보기 (원본 diff)</summary>
-        <pre className="max-h-80 overflow-auto text-xs p-3 bg-panel">{diff}</pre>
+        <pre className="max-h-80 overflow-auto text-xs p-3 bg-baseplate rounded-xl border">{diff}</pre>
       </details>
     </>
   )

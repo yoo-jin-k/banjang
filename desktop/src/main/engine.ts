@@ -1,6 +1,10 @@
+import { dirname, join, resolve, sep } from 'node:path'
+import { realpath, stat } from 'node:fs/promises'
+import { chatIdPattern, validChatPath } from '../shared'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
+import { resolveEnginePath } from './path'
 import type { Connection } from '../shared'
 
 export function parseReady(line: string): Connection {
@@ -23,13 +27,31 @@ export function parseReady(line: string): Connection {
 }
 
 export function launchEngine(cwd: string, db?: string) {
+  const deadline = Date.now() + 15000
+  let stopped = false
+  const engine = resolveEnginePath().then((path) => {
+    if (stopped) throw new Error('엔진 시작이 취소되었습니다.')
+    return spawnEngine(cwd, db, path, deadline)
+  })
+  void engine.catch(() => undefined)
+  return {
+    connection: async () => (await engine).connection(),
+    stop: async () => {
+      stopped = true
+      const running = await engine.catch(() => undefined)
+      await running?.stop()
+    },
+  }
+}
+
+function spawnEngine(cwd: string, db: string | undefined, path: string, deadline: number) {
   const args = ['run', 'banjang', 'serve', '--port', '0']
-  if (db) args.push('--db', db)
+  args.push('--db', databasePath(cwd, db))
   const child = spawn('uv', args, {
     cwd,
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'ignore'],
-    env: { ...process.env, UV_NO_SYNC: '1', UV_OFFLINE: '1' },
+    env: { ...process.env, PATH: path, UV_NO_SYNC: '1', UV_OFFLINE: '1' },
   })
   const lines = createInterface({ input: child.stdout })
   let exited = false
@@ -72,7 +94,7 @@ export function launchEngine(cwd: string, db?: string) {
     }
     const timeout = setTimeout(
       () => fail(new Error('엔진이 15초 안에 응답하지 않았습니다.')),
-      15000,
+      Math.max(0, deadline - Date.now()),
     )
     child.once('error', () => fail(new Error('uv와 엔진 폴더를 확인해 주세요.')))
     child.once('exit', () => fail(new Error('엔진이 종료되었습니다. 앱을 다시 시작해 주세요.')))
@@ -95,4 +117,21 @@ export function launchEngine(cwd: string, db?: string) {
     },
     stop,
   }
+}
+
+export function databasePath(cwd: string, db?: string) {
+  return resolve(cwd, db || '.banjang/events.db')
+}
+
+export async function chatFilePath(db: string, id: string, path: string) {
+  if (typeof id !== 'string' || !chatIdPattern.test(id) || !validChatPath(path))
+    throw new Error('잘못된 대화 파일 경로입니다.')
+  const chats = join(await realpath(dirname(db)), 'chats')
+  const folder = join(chats, id)
+  if (await realpath(chats) !== chats || await realpath(folder) !== folder)
+    throw new Error('대화 폴더가 변경되었습니다.')
+  const file = await realpath(join(folder, path))
+  if (!file.startsWith(folder + sep) || !(await stat(file)).isFile())
+    throw new Error('대화 폴더 안의 파일만 열 수 있습니다.')
+  return file
 }

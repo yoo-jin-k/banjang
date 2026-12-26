@@ -1,4 +1,4 @@
-import type { Connection } from '../../shared'
+import type { Connection, ProposedTask, Usage } from '../../shared'
 
 export type State =
   | 'created'
@@ -26,10 +26,40 @@ export type RunEvent = {
   created_at: string
 }
 export type Detail = { run: Run; state: State; attempt: number; events: RunEvent[] }
+export type Dependency = { id: string; run_id: string }
+export function dependencies(detail?: Detail): Dependency[] {
+  const value = detail?.events.find((e) => e.type === 'dependencies_set')?.payload.depends_on
+  return Array.isArray(value)
+    ? value.filter((item) => typeof item?.id === 'string' && typeof item.run_id === 'string')
+    : []
+}
 export type AuthMethod = 'subscription' | 'unknown' | 'api_key' | 'not_logged_in' | 'not_installed'
+export type AgentChoice = { kind: 'claude' | 'codex'; model?: string }
+export type ChatMessage = { role: 'user' | 'assistant'; text: string }
+export type ChatRequest = { chat_id: string; repo?: string; lead: AgentChoice; messages: ChatMessage[] }
+export type ChatFile = { path: string; size: number }
+export type ContextUsage = { used: number | null; window: number | null; source: 'reported' | 'estimated' }
+export type ChatReply = { context: ContextUsage; workspace: string; files: ChatFile[]; warning?: string | null; reply: string; tasks: ProposedTask[] }
+export type PlanRequest = {
+  workflow_path?: string
+  repo?: string
+  tasks: (ProposedTask & { agent: AgentChoice })[]
+}
+export type TestCommands = { command: string | null; setup: string | null }
+export type ProjectTests = TestCommands & {
+  repo: string
+  configured: boolean
+  suggestion: TestCommands | null
+}
+export type PlanStarted = { runs: { id: string; run_id: string }[] }
+export type Login = {
+  agent: AgentChoice['kind']
+  state: 'idle' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled'
+  message: string
+}
 type Status = {
   billing_mode: 'subscription' | 'api_key'
-  agents: { agent: string; method: AuthMethod; detail: string }[]
+  agents: { agent: string; method: AuthMethod; detail: string; path?: string | null }[]
 }
 export type Action = 'approve' | 'reject' | 'resume'
 type Result = { id: string; state: State }
@@ -56,11 +86,22 @@ export function createApi({ port, token }: Connection) {
   }
   const route = (id: string) => '/runs/' + encodeURIComponent(id)
   return {
+    projectTests: (repo: string) =>
+      request<ProjectTests>('/project-tests?repo=' + encodeURIComponent(repo)),
+    saveProjectTests: (repo: string, commands: TestCommands) =>
+      request<ProjectTests>('/project-tests', { repo, ...commands }),
+    usage: (refresh = false) => request<Usage>(refresh ? '/usage?refresh=1' : '/usage'),
+    login: (agent: Login['agent'], action?: 'start' | 'cancel') =>
+      request<Login>('/agents/' + agent + '/login' + (action === 'cancel' ? '/cancel' : ''), action ? {} : undefined),
     status: () => request<Status>('/status'),
     list: () => request<Run[]>('/runs'),
     detail: (id: string) => request<Detail>(route(id)),
     diff: (id: string) => request<{ diff: string }>(route(id) + '/diff'),
-    start: (path: string) => request<Result>('/runs', { workflow_path: path }),
+    compact: (body: ChatRequest) => request<{ summary: string; context: ContextUsage }>('/chat/compact', body),
+    chat: (body: ChatRequest) => request<ChatReply>('/chat', body),
+    startPlan: (body: PlanRequest) => request<PlanStarted>('/plans', body),
+    start: (path: string, agent?: AgentChoice, task?: string, repo?: string, title?: string | null) =>
+      request<Result>('/runs', { workflow_path: path || undefined, agent, task, repo, title }),
     action: (id: string, action: Action, reason?: string) =>
       request<Result>(route(id) + '/' + action, action === 'reject' ? { reason } : {}),
   }

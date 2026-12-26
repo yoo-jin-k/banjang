@@ -1,13 +1,17 @@
+import { runDetailQuery } from './runDetailQuery'
+import { UsageButton } from './UsageButton'
 import { useRef, useEffect, useState, lazy, Suspense } from 'react'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQueries, useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
+  Settings as Gear,
   PanelLeft,
   GitBranch,
-  FilePlus2,
-  History,
+  Plus,
+  MessageSquare,
+  PanelRight,
+  CircleUserRound,
   ArrowRight,
   FolderOpen,
-  RefreshCw,
   Check,
   GitMerge,
   RotateCw,
@@ -24,8 +28,9 @@ import {
 import { Button } from './components/ui/button'
 import {
   createApi,
+  dependencies,
   subscribe,
-  type AuthMethod,
+  type AgentChoice,
   type Action,
   type Api,
   type Detail,
@@ -34,31 +39,28 @@ import {
 } from './api'
 import { useUI, selectRun, connect } from './store'
 
+import { AgentDialog, warnings, useAgentStatus } from './AgentDialog'
+import { activeConversation, useChat } from './chatStore'
+import { Chat, MergeAlert, NextTaskNotice, Reports } from './Chat'
+
+import { Badge, labels, date, useNow, workflowAgent } from './RunInfo'
+import { Settings } from './Settings'
+import { Projects } from './Projects'
+import { TaskPanel, type Scope } from './TaskPanel'
+
 const Changes = lazy(() => import('./Changes'))
-const labels = {
-  created: '준비 중',
-  implementing: '구현 중',
-  testing: '테스트 중',
-  reviewing: '검토 중',
-  awaiting_approval: '승인 대기',
-  merging: '병합 중',
-  succeeded: '완료',
-  failed: '실패',
-  usage_limited: '사용량 제한',
-  rejected: '거절됨',
-  running: '진행 중',
-}
 const stages = [
   ['implementing', '구현', FileCode2],
   ['testing', '테스트', ListChecks],
   ['reviewing', '검토', ScanSearch],
   ['awaiting_approval', '승인 대기', UserCheck],
-  ['merging', '병합', GitMerge],
+  ['merging', '테스트 후 병합', GitMerge],
 ] as const
 const eventLabels: Record<string, string> = {
   billing_check: '인증 확인',
   run_started: '실행 시작',
   workflow_loaded: '순서표 불러옴',
+  dependencies_set: '선행 작업 지정',
   worktree_created: '작업 트리 생성',
   step_started: '단계 시작',
   step_finished: '단계 종료',
@@ -67,33 +69,12 @@ const eventLabels: Record<string, string> = {
   run_finished: '실행 종료',
   run_interrupted: '실행 중단',
 }
-const date = (value: string) =>
-  new Date(value).toLocaleString('ko-KR', {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  })
-function Badge({ state }: { state: Run['status'] }) {
-  const tone =
-    state === 'succeeded'
-      ? 'text-success'
-      : state === 'awaiting_approval'
-        ? 'text-waiting'
-        : state === 'failed'
-          ? 'text-failure'
-          : state === 'rejected' || state === 'usage_limited'
-            ? 'text-stopped'
-            : 'text-running'
-  return <span className={'badge ' + tone}>{labels[state] ?? state}</span>
-}
 function Loading() {
   return (
     <div role="status" className="p-4 space-y-2 motion-safe:animate-pulse">
       <span className="sr-only">불러오는 중…</span>
       {[1, 2, 3].map((n) => (
-        <div key={n} className="h-8 bg-raised rounded last:w-2/3" />
+        <div key={n} className="h-8 bg-raised rounded-full last:w-2/3" />
       ))}
     </div>
   )
@@ -145,12 +126,12 @@ function Flow({ detail }: { detail: Detail }) {
 }
 
 function RunDetail({ api, id }: { api: Api; id: string }) {
-  const query = useQuery({ queryKey: ['detail', id], queryFn: () => api.detail(id) })
+  const query = useQuery(runDetailQuery(api, id))
   const cache = useQueryClient()
   const connection = useUI((s) => s.connection)
   const data = query.data
   useEffect(() => {
-    if (!connection || !query.isSuccess) return
+    if (!connection || !query.isSuccess || data?.run.finished_at) return
     const seq = cache.getQueryData<Detail>(['detail', id])?.events.at(-1)?.seq ?? 0
     return subscribe(
       connection,
@@ -163,10 +144,15 @@ function RunDetail({ api, id }: { api: Api; id: string }) {
         if (online) void cache.invalidateQueries({ queryKey: ['detail', id] })
       },
     )
-  }, [connection, id, cache, query.isSuccess])
+  }, [connection, id, cache, query.isSuccess, data?.run.finished_at])
   const [tab, setTab] = useState('진행')
   const waiting = data?.state === 'awaiting_approval'
   const diff = useQuery({ queryKey: ['diff', id], queryFn: () => api.diff(id), enabled: waiting })
+  const parents = dependencies(data)
+  const results = useQueries({
+    queries: parents.map(({ run_id }) => runDetailQuery(api, run_id, data?.state === 'created')),
+  })
+  const blocked = data?.state === 'created' && results.some((r) => r.data?.state !== 'succeeded')
   if (query.error) return <Failure error={query.error} retry={query.refetch} />
   if (!data) return <Loading />
   const branch = String(
@@ -180,8 +166,14 @@ function RunDetail({ api, id }: { api: Api; id: string }) {
             <h1 title={data.run.task} className="truncate">
               {data.run.task}
             </h1>
-            <Badge state={data.state} />
+            <Badge state={data.state} ordered={blocked} />
           </div>
+          {parents.length > 0 && (
+            <p className="text-xs text-muted break-all">
+              먼저 끝나야 하는 작업: {parents.map((parent) => parent.id).join(', ')}
+              {blocked && ' 선행 작업이 병합될 때까지 기다려 주세요.'}
+            </p>
+          )}
           <div className="flex items-center gap-2 text-muted text-xs font-mono mt-1">
             <GitBranch size={14} />
             <span className="truncate" title={branch}>
@@ -193,12 +185,13 @@ function RunDetail({ api, id }: { api: Api; id: string }) {
           <Decisions
             api={api}
             id={id}
-            waiting={waiting}
+            detail={data}
+            blocked={blocked}
             ready={diff.isSuccess && !diff.isFetching}
           />
         )}
       </header>
-      <nav role="tablist" aria-label="실행 상세" className="flex gap-4 border-b px-4">
+      <nav role="tablist" aria-label="실행 상세" className="flex gap-1 border-b px-4 py-1">
         {['진행', '기록', '변경'].map((name) => (
           <button
             key={name}
@@ -260,14 +253,17 @@ function RunDetail({ api, id }: { api: Api; id: string }) {
 function Decisions({
   api,
   id,
-  waiting,
+  detail,
   ready,
+  blocked,
 }: {
   api: Api
   id: string
-  waiting: boolean
+  detail: Detail
   ready: boolean
+  blocked: boolean
 }) {
+  const waiting = detail.state === 'awaiting_approval'
   const cache = useQueryClient()
   const [reason, setReason] = useState('')
   const [open, setOpen] = useState(false)
@@ -281,8 +277,12 @@ function Decisions({
   }, [open])
   const command = useMutation({
     mutationFn: (action: Action) => api.action(id, action, reason.trim()),
-    onSettled: async () => {
+    onSettled: async (result) => {
       await Promise.all([
+        cache.invalidateQueries({
+          queryKey: ['diff', id],
+          refetchType: result?.state === 'awaiting_approval' ? 'active' : 'none',
+        }),
         cache.invalidateQueries({ queryKey: ['detail', id] }),
         cache.invalidateQueries({ queryKey: ['runs'] }),
       ])
@@ -295,6 +295,8 @@ function Decisions({
   }
   return (
     <div className="max-w-1/2 min-w-0">
+      {waiting && <NextTaskNotice api={api} id={id} />}
+      {!command.isPending && <MergeAlert detail={detail} showPath />}
       <div className="flex gap-2 justify-end">
         {waiting ? (
           <>
@@ -319,7 +321,7 @@ function Decisions({
             {open && (
               <dialog
                 aria-label="실행 거절"
-                className="m-auto w-80 rounded-lg border bg-raised text-ink p-4"
+                className="m-auto w-80 rounded-xl border bg-panel text-ink p-4"
                 ref={modal}
                 onCancel={close}
                 onKeyDown={(e) => {
@@ -354,7 +356,7 @@ function Decisions({
                   <label htmlFor="reason">거절 사유</label>
                   <input
                     id="reason"
-                    className="w-full h-8 rounded border bg-baseplate px-2 mt-2 mb-4"
+                    className="w-full h-8 rounded-full border bg-panel px-2 mt-2 mb-4"
                     required
                     value={reason}
                     onChange={(e) => setReason(e.target.value)}
@@ -374,7 +376,7 @@ function Decisions({
         ) : (
           <Button
             variant="outline"
-            disabled={command.isPending}
+            disabled={command.isPending || blocked}
             onClick={() => command.mutate('resume')}
           >
             <RotateCw />
@@ -384,7 +386,7 @@ function Decisions({
       </div>
       {command.isPending && (
         <p role="status" className="text-muted text-right">
-          요청 처리 중…
+          {command.variables === 'approve' ? '병합 전 테스트 및 병합 중…' : '요청 처리 중…'}
         </p>
       )}
       {command.error && (
@@ -411,16 +413,9 @@ function Decisions({
   )
 }
 
-function useNow(ms: number) {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), ms)
-    return () => clearInterval(timer)
-  }, [ms])
-  return now
-}
 function Progress({ detail }: { detail: Detail }) {
   const { run, attempt, events } = detail
+  const agent = workflowAgent(events)
   const now = useNow(1000)
   const seconds = Math.max(
     0,
@@ -452,6 +447,14 @@ function Progress({ detail }: { detail: Detail }) {
           저장소
         </dt>
         <dd>{run.repo}</dd>
+        {agent && (
+          <>
+            <dt>작업자</dt>
+            <dd className="break-all">
+              {agent.kind}, {agent.model ?? (agent.kind === 'claude' ? 'sonnet' : '기본 모델')}
+            </dd>
+          </>
+        )}
         <dt>시작 시각</dt>
         <dd>{date(run.created_at)}</dd>
       </dl>
@@ -501,14 +504,36 @@ function Events({ events }: { events: Detail['events'] }) {
 }
 export function Workspace({ api }: { api: Api }) {
   const cache = useQueryClient()
+  const [screen, setScreen] = useState<'대화' | '실행' | '화면' | 'AI 연결'>('대화')
+  const chat = screen === '대화'
+  const settings = screen === '화면' || screen === 'AI 연결'
   const [collapsed, setCollapsed] = useState(false)
+  const collapseTrigger = useRef<HTMLButtonElement>(null)
+  const [search, setSearch] = useState('')
+  const [chatActions, setChatActions] = useState<HTMLDivElement | null>(null)
+  const [panel, setPanel] = useState(() => window.innerWidth >= 1200)
+  useEffect(() => {
+    function resize() {
+      if (!settings && window.innerWidth < 1200) setPanel(false)
+    }
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [settings])
+  const { messages, id: chatId } = useChat(activeConversation)
+  const [selection, setSelection] = useState<{ chatId: string; scope: Scope }>()
+  if (selection && selection.chatId !== chatId) setSelection(undefined)
+  const scope = selection?.scope ?? (messages.some(turn => turn.cards.some(card => card.runId)) ? '이 대화' : '전체')
   const selected = useUI((s) => s.selected)
   const list = useQuery({ queryKey: ['runs'], queryFn: api.list })
   const current = selected ?? list.data?.[0]?.id
+  const [workflow, setWorkflow] = useState<string | null>(null)
+  const trigger = useRef<HTMLElement | null>(null)
   const start = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (request: { path: string; agent: AgentChoice } | null) => {
+      if (request) return api.start(request.path, request.agent)
       const path = await window.banjang.chooseWorkflow()
-      return path ? api.start(path) : null
+      if (path) setWorkflow(path)
+      return null
     },
     onSuccess: async (result) => {
       if (result) {
@@ -518,167 +543,181 @@ export function Workspace({ api }: { api: Api }) {
     },
   })
 
+  function chooseWorkflow(event: React.MouseEvent<HTMLButtonElement>) {
+    setScreen('실행')
+    trigger.current = event.currentTarget
+    start.mutate(null)
+  }
+
+  function view(id: string) {
+    selectRun(id)
+    if (window.innerWidth < 1200) setPanel(false)
+    setScreen('실행')
+  }
+  const runs = list.data ?? []
+  const byId = new Map(runs.map((run) => [run.id, run]))
+  const title = settings ? '설정' : chat ? '대화' : ((current && byId.get(current)?.task) ?? '실행')
+  const collapseButton = (
+    <Button
+      size="icon"
+      variant="ghost"
+      ref={collapseTrigger}
+      aria-label={collapsed ? '펼치기 프로젝트 목록' : '접기 프로젝트 목록'}
+      aria-expanded={!collapsed}
+      onClick={() => {
+        setCollapsed(!collapsed)
+        queueMicrotask(() => collapseTrigger.current?.focus())
+      }}
+    >
+      <PanelLeft />
+    </Button>
+  )
+  const newRun = (
+    <Button
+      size="icon"
+      variant="ghost"
+      aria-label="시작하기 새 실행"
+      title={start.isPending ? '시작 중…' : '새 실행'}
+      onClick={chooseWorkflow}
+      disabled={start.isPending}
+    >
+      <Plus />
+    </Button>
+  )
   return (
     <>
-      <div className="flex min-h-0 flex-1">
-        <aside
-          className={
-            'flex flex-col border-r bg-panel shrink-0 ' +
-            (collapsed ? 'w-12' : 'w-[224px] lg:w-[260px]')
-          }
+      <Reports api={api} runs={runs} />
+      <div className="relative flex min-h-0 flex-1">
+        <nav
+          aria-label="화면 선택"
+          className="flex flex-col items-center w-12 shrink-0 gap-2 py-3 border-r"
         >
-          <div
-            className={'flex items-center gap-2 border-b py-3 ' + (collapsed ? 'flex-col' : 'px-3')}
-          >
+          {(['대화', '실행'] as const).map((name, index) => (
             <Button
+              key={name}
+              title={name}
+              aria-label={name}
               size="icon"
               variant="ghost"
-              aria-label={collapsed ? '펼치기 실행 목록' : '접기 실행 목록'}
-              aria-expanded={!collapsed}
-              onClick={() => setCollapsed(!collapsed)}
+              className="border border-transparent aria-pressed:border-primary aria-pressed:bg-raised aria-pressed:text-ink [&_svg]:size-[18px]"
+              aria-pressed={screen === name}
+              onClick={() => setScreen(name)}
             >
-              <PanelLeft />
+              {index === 0 ? <MessageSquare /> : <ListChecks />}
             </Button>
-            {!collapsed && <strong className="text-base mr-auto">반장</strong>}
-            <Button
-              size={collapsed ? 'icon' : 'default'}
-              aria-label="시작하기 새 실행"
-              onClick={() => start.mutate()}
-              disabled={start.isPending}
-            >
-              <FilePlus2 />
-              {!collapsed && (start.isPending ? '시작 중…' : '새 실행')}
-            </Button>
+          ))}
+          <div ref={setChatActions} />
+          {collapsed && collapseButton}
+          <Button size="icon" variant="ghost" className="mt-auto aria-pressed:bg-raised"
+            title="설정" aria-label="설정" aria-pressed={settings} onClick={() => setScreen('화면')}>
+            <Gear />
+          </Button>
+        </nav>
+        <Projects api={api} collapsed={collapsed} collapse={!collapsed && collapseButton} search={search}
+          setSearch={setSearch} visible={chat} show={() => setScreen('대화')} runs={byId} />
+        <main className="flex flex-col min-w-0 flex-1 bg-panel">
+          <div className="flex items-center justify-between gap-3 px-3 h-10 shrink-0 border-b">
+            {!chat && <Button size="sm" variant="ghost" onClick={() => setScreen('대화')}>대화로 돌아가기</Button>}
+            <span title={title} className="truncate rounded-full font-heading bg-raised px-3 py-1 font-semibold">
+              {title}
+            </span>
+            {!settings && !panel && <Button size="icon" variant="ghost" aria-expanded={false}
+              aria-label="작업 패널 열기" onClick={() => setPanel(true)}><PanelRight /></Button>}
           </div>
-          {!collapsed && (
-            <>
-              <div className="flex items-center gap-2 text-muted text-xs px-3 h-12 shrink-0">
-                <History size={16} />
-                <h2>실행 목록</h2>
-                {list.data?.length}
-                <Button
-                  className="ml-auto"
-                  aria-label="새로고침하기"
-                  size="icon"
-                  variant="ghost"
-                  onClick={() => {
-                    void list.refetch()
-                    void cache.invalidateQueries({ queryKey: ['status'] })
-                  }}
-                >
-                  <RefreshCw />
-                </Button>
-              </div>
-              <div className="overflow-y-auto px-2 pb-2">
-                {list.data?.map((run) => (
-                  <RunItem api={api} key={run.id} run={run} active={current === run.id} />
-                ))}
-              </div>
-            </>
-          )}
-        </aside>
-        <main className="flex flex-col min-w-0 flex-1">
-          {start.error && (
+          <div hidden={!chat} className="min-h-0 flex-1">
+            <Chat
+              key={chatId}
+              api={api}
+              visible={chat}
+              actions={chatActions}
+              show={() => {
+                setSearch('')
+                setScreen('대화')
+              }}
+              renderStatus={(id, ordered) => {
+                const run = byId.get(id)
+                return run && chat && <RunBadge api={api} run={run} ordered={ordered} />
+              }}
+              view={view}
+            />
+          </div>
+          <Settings api={api} tab={settings ? screen : null} select={setScreen} />
+          {screen === '실행' && start.error && (
             <div role="alert" className="flex items-center gap-2 text-failure p-2 border-b">
               <span className="truncate" title={start.error.message}>
                 {start.error.message}
               </span>
-              <Button size="sm" variant="outline" onClick={() => start.mutate()}>
+              <Button size="sm" variant="outline" onClick={chooseWorkflow}>
                 다시 시도
               </Button>
             </div>
           )}
-          {list.isPending ? (
-            <Loading />
-          ) : list.error ? (
-            <Failure error={list.error} retry={list.refetch} />
-          ) : !list.data.length ? (
-            <div className="center flex-col">
-              <Inbox size={32} />
-              <h1 className="text-ink">첫 작업을 시작해 보세요</h1>
-              <p>신뢰하는 YAML 순서표를 선택하면 바로 실행됩니다.</p>
-              <Button
-                aria-label="선택하기 (순서표)"
-                onClick={() => start.mutate()}
-                disabled={start.isPending}
-              >
-                순서표 선택
-                <ArrowRight />
-              </Button>
-            </div>
-          ) : (
-            current && <RunDetail key={current} api={api} id={current} />
-          )}
+          {screen === '실행' &&
+            (list.isPending ? (
+              <Loading />
+            ) : list.error ? (
+              <Failure error={list.error} retry={list.refetch} />
+            ) : !list.data.length ? (
+              <div className="center flex-col">
+                <Inbox size={32} />
+                <h1 className="text-ink">첫 작업을 시작해 보세요</h1>
+                <p>신뢰하는 YAML 순서표를 선택한 뒤 작업자를 지정하세요.</p>
+                <Button
+                  aria-label="선택하기 (순서표)"
+                  onClick={chooseWorkflow}
+                  disabled={start.isPending}
+                >
+                  순서표 선택
+                  <ArrowRight />
+                </Button>
+              </div>
+            ) : (
+              current && <RunDetail key={current} api={api} id={current} />
+            ))}
         </main>
+        {!settings && panel && (
+          <TaskPanel api={api} runs={runs} pending={list.isPending} error={list.isError}
+            current={chat ? undefined : current} view={view} close={() => setPanel(false)}
+            scope={scope} select={scope => setSelection({ chatId, scope })} newRun={newRun}
+            refresh={() => {
+              void list.refetch()
+              void cache.invalidateQueries({ queryKey: ['status'] })
+            }} />
+        )}
       </div>
-      <StatusBar api={api} />
+      {workflow && (
+        <AgentDialog
+          api={api}
+          path={workflow}
+          onClose={(choice) => {
+            setWorkflow(null)
+            trigger.current?.focus()
+            if (choice) start.mutate({ path: workflow, agent: choice })
+          }}
+        />
+      )}
+      <StatusBar api={api} open={() => setScreen('AI 연결')} />
     </>
   )
 }
-function RunItem({ api, run, active }: { api: Api; run: Run; active: boolean }) {
-  const state = useQuery<Detail>({
-    queryKey: ['detail', run.id],
-    queryFn: () => api.detail(run.id),
-    enabled: !active && !run.finished_at,
-  }).data?.state
-  return (
-    <button
-      aria-label={'열기 ' + run.task}
-      aria-pressed={active}
-      onClick={() => selectRun(run.id)}
-      title={run.task}
-      className="run"
-    >
-      <span className="flex items-center gap-2">
-        <Badge state={run.finished_at ? run.status : (state ?? run.status)} />
-        <span className="truncate">{run.task}</span>
-      </span>
-      <span className="flex gap-2 justify-between text-xs font-mono text-muted">
-        <span className="truncate">{run.id}</span>
-        <RelativeTime value={run.created_at} />
-      </span>
-    </button>
-  )
+function RunBadge({ api, run, ordered }: {
+  api: Api; run: Run; ordered?: boolean
+}) {
+  const detail = useQuery(runDetailQuery(api, run.id, !run.finished_at)).data
+  return <Badge ordered={ordered || !!dependencies(detail).length}
+    state={run.finished_at ? run.status : (detail?.state ?? run.status)} />
 }
-function RelativeTime({ value }: { value: string }) {
-  const minutes = Math.floor((useNow(30000) - Date.parse(value)) / 60000)
-  return (
-    <time className="shrink-0" title={date(value)}>
-      {minutes < 1
-        ? '방금'
-        : minutes < 60
-          ? minutes + '분 전'
-          : minutes < 1440
-            ? Math.floor(minutes / 60) + '시간 전'
-            : Math.floor(minutes / 1440) + '일 전'}
-    </time>
-  )
-}
-const warnings: Record<Exclude<AuthMethod, 'subscription'>, string> = {
-  unknown: '인증 방식 확인 필요',
-  api_key: 'API 키 사용 중, 별도 과금 가능',
-  not_logged_in: '로그인 필요, 실행 불가',
-  not_installed: 'CLI 미설치, 실행 불가',
-}
-function StatusBar({ api }: { api?: Api }) {
+
+function StatusBar({ api, open }: { api?: Api; open?: () => void }) {
   const { connection, online } = useUI()
-  const status = useQuery({
-    queryKey: ['status', connection?.port],
-    queryFn: api?.status,
-    enabled: !!api,
-  })
+  const status = useAgentStatus(api)
   const agents = status.data?.agents ?? []
-  const problems = agents.filter((a) => a.method !== 'subscription')
   return (
     <footer
       role="status"
-      className="flex items-center shrink-0 h-6 border-t bg-panel px-3 gap-4 text-xs text-muted"
+      className="flex items-center shrink-0 h-[26px] border-t bg-baseplate px-3 gap-4 text-xs text-muted"
     >
-      <span
-        className={'badge ' + (!api ? 'text-failure' : online ? 'text-success' : 'text-waiting')}
-      >
-        {!api ? '엔진 끊김' : online ? '엔진 연결됨' : '엔진 재연결 중'}
-      </span>
+      <UsageButton api={api} online={online} port={connection?.port} />
       {api &&
         (status.error ? (
           <button className="text-waiting" onClick={() => status.refetch()}>
@@ -688,22 +727,23 @@ function StatusBar({ api }: { api?: Api }) {
           '인증 확인 중…'
         ) : !agents.length ? (
           <span className="text-waiting">인증 방식 확인 필요</span>
-        ) : !problems.length ? (
-          <span title="기본 인증 방식이며 순서표에 따라 별도 요금이 발생할 수 있습니다">
-            구독 사용량
-          </span>
         ) : (
-          problems.map(
-            ({ agent, method }) =>
-              method !== 'subscription' && (
-                <span
-                  key={agent}
-                  className={method === 'unknown' ? 'text-waiting' : 'text-failure'}
-                >
-                  {agent} {warnings[method]}
-                </span>
-              ),
-          )
+          agents.map(({ agent, method, detail, path }) => (
+            <button onClick={open}
+              key={agent}
+              title={[detail, path].filter(Boolean).join('\n')}
+              className={'min-w-0 truncate hover:underline ' + (
+                method === 'subscription'
+                  ? 'text-muted'
+                  : method === 'unknown'
+                    ? 'text-waiting'
+                    : 'text-failure'
+              )}
+            >
+              <CircleUserRound className="inline mr-1" size={13} />
+              {agent} {method === 'subscription' ? '구독' : warnings[method]}
+            </button>
+          ))
         ))}
       <span className="ml-auto font-mono">포트 {connection?.port ?? '—'}</span>
     </footer>
@@ -724,8 +764,7 @@ export default function App() {
     const refresh = (id?: string) => {
       void cache.invalidateQueries({ queryKey: ['runs'] })
       if (id) {
-        const selected = useUI.getState().selected ?? cache.getQueryData<Run[]>(['runs'])?.[0]?.id
-        if (id !== selected) void cache.invalidateQueries({ queryKey: ['detail', id] })
+        void cache.invalidateQueries({ queryKey: ['detail', id] })
       } else {
         void cache.invalidateQueries({ queryKey: ['detail'] })
       }
