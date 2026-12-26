@@ -1,3 +1,4 @@
+import { useNames } from './names'
 import { BrowserPanel, type BrowserState } from './WorkspaceFiles'
 import { runDetailQuery } from './runDetailQuery'
 import { useState, type KeyboardEvent, type ReactNode } from 'react'
@@ -125,6 +126,7 @@ function AgentCard({ api, run, card, active, open }: {
     gcTime: run.finished_at ? Infinity : undefined,
   })
   const events = data?.events ?? []
+  const worker = useNames(state => state.worker)
   const agent = card?.agent ?? workflowAgent(events)
   const title = card?.title?.trim() || run.task.trim().split(/\r?\n/)[0]
   const result = events.findLast(event =>
@@ -139,7 +141,7 @@ function AgentCard({ api, run, card, active, open }: {
         {error ? '결과 조회 실패' : String(result?.summary ?? result?.reason ?? (data ? '결과 대기 중' : '조회 중…'))}
       </span>
       <span className="flex items-center gap-2 text-xs text-muted">
-        <span>{agent?.kind ?? '작업자 미상'}</span>
+        <span>{agent?.kind ?? worker + ' 미상'}</span>
         <RelativeTime value={run.created_at} />
         <span className="truncate">{agent ? agent.model ?? '기본 모델' : ''}</span>
       </span>

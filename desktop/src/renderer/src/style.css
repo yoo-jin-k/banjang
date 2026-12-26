@@ -164,3 +164,59 @@ html[data-theme="dark"] {
     @apply border-stopped border-dashed text-stopped;
   }
 }
+
+@media (width: 1200px) {
+  aside[aria-label="작업"] {
+    @apply absolute right-0 top-10 bottom-0 z-10 border-t border-muted;
+  }
+}
+
+.file-source {
+  @apply flex-1 min-w-0 min-h-0 overflow-hidden;
+}
+
+/* 편집기의 인라인 창 높이를 실제 남은 영역에 맞춥니다. */
+.file-source > section {
+  height: 100% !important;
+  min-width: 0;
+}
+
+.document {
+  overflow-wrap: anywhere;
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 1rem 0 3rem;
+  color: var(--color-ink);
+  font-size: 15px;
+  line-height: 1.75;
+}
+.document :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.4em 0 0.6em;
+  font-weight: 650;
+  line-height: 1.35;
+}
+.document h1 { font-size: 2em; }
+.document h2 { font-size: 1.5em; }
+.document h3 { font-size: 1.2em; }
+.document > :first-child { margin-top: 0; }
+.document :is(p, ul, ol, blockquote, table, pre, hr) { margin-block: 0.85em; }
+.document ul { list-style: disc; }
+.document ol { list-style: decimal; }
+.document :is(ul, ol) { padding-left: 1.6em; }
+.document .task-list-item { list-style: none; }
+.document blockquote {
+  padding-left: 1em;
+  border-left: 3px solid var(--color-line);
+  color: var(--color-muted);
+}
+.document u { color: var(--color-running); text-underline-offset: 3px; }
+.document :is(pre, code) {
+  background: var(--color-raised);
+  border-radius: 0.35em;
+}
+.document code { padding: 0.12em 0.3em; font-size: 0.92em; }
+.document pre { padding: 1em; }
+.document pre code { padding: 0; }
+.document :is(table, pre) { display: block; max-width: 100%; overflow-x: auto; }
+.document :is(th, td) { border: 1px solid var(--color-line); padding: 0.4em 0.8em; white-space: nowrap; }
+.document th { background: var(--color-raised); }

@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { useEffect, useImperativeHandle, useRef, useState, type ReactNode } from 'react'
 import { useIsMutating, useMutation, useQueries } from '@tanstack/react-query'
-import { ChevronRight, Folder, MessageSquare, Plus, Search, Trash2 } from 'lucide-react'
+import { ChevronRight, Folder, MessageSquare, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { Button } from './components/ui/button'
-import { deleteConversation, newConversation, removeProject, useChat, type Conversation, type ProjectAgents } from './chatStore'
+import { deleteConversation, newConversation, removeProject, renameConversation, useChat, type Conversation, type ProjectAgents } from './chatStore'
 import type { Api, Run } from './api'
 import { runDetailQuery } from './runDetailQuery'
 import { ProjectDialog } from './ProjectDialog'
@@ -22,7 +23,7 @@ function Activity({ api, item, runs }: { api: Api; item: Conversation; runs: Map
   const busy = sending > 0 || item.messages.some(turn => turn.dispatch === 'starting') ||
     states.some(state => state && !['succeeded', 'failed', 'rejected', 'usage_limited', 'awaiting_approval'].includes(state))
   return (
-    <span className="flex items-center gap-2 text-xs text-muted mt-1 pr-6">
+    <span className="flex flex-wrap items-center gap-2 text-xs text-muted mt-1">
       {[...new Set([item.lead.kind, ...cards.map(card => card.agent.kind)])].map(kind =>
         <span key={kind} className="rounded-full border bg-panel px-1.5">{kind}</span>)}
       {busy && <span className="text-running">진행 중</span>}
@@ -31,10 +32,40 @@ function Activity({ api, item, runs }: { api: Api; item: Conversation; runs: Map
   )
 }
 
+function TitleInput({ item, close }: { item: Conversation; close: () => void }) {
+  const [original] = useState(item.title)
+  const finished = useRef(false)
+  function finish(input: HTMLInputElement, save: boolean, focus: boolean) {
+    if (finished.current) return
+    finished.current = true
+    if (save && input.value !== original) renameConversation(item.id, input.value)
+    close()
+    if (focus) queueMicrotask(() => document.getElementById('conversation-' + item.id)?.focus())
+  }
+  return <input autoFocus aria-label="대화 이름" defaultValue={original}
+    className="min-w-0 flex-1 rounded-lg border bg-panel p-2"
+    onFocus={event => event.currentTarget.select()}
+    onPaste={event => {
+      const text = event.clipboardData.getData('text/plain')
+      if (!/[\r\n]/.test(text)) return
+      event.preventDefault()
+      const input = event.currentTarget
+      input.setRangeText(text.replace(/[\r\n]+/g, ' '), input.selectionStart!, input.selectionEnd!, 'end')
+    }}
+    onBlur={event => finish(event.currentTarget, true, false)}
+    onKeyDown={event => {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return
+      if (event.key !== 'Enter' && event.key !== 'Escape') return
+      event.preventDefault()
+      finish(event.currentTarget, event.key === 'Enter', true)
+    }} />
+}
+
 const folder = (path: string) => path.split('/').filter(Boolean).at(-1) ?? '/'
 
-export function Projects({ api, runs, visible, show, collapse, collapsed, search, setSearch }: {
+export function Projects({ ref, api, runs, visible, show, collapse, collapsed, search, setSearch }: {
   api: Api
+  ref: React.Ref<(trigger: HTMLButtonElement) => void>
   runs: Map<string, Run>
   visible: boolean
   show: () => void
@@ -46,9 +77,11 @@ export function Projects({ api, runs, visible, show, collapse, collapsed, search
   const { projects, conversations, activeId } = useChat()
   const [folded, setFolded] = useState<string[]>([])
   const [more, setMore] = useState<string[]>([])
+  const [editing, setEditing] = useState<string>()
   const [confirm, setConfirm] = useState<string | null>(null)
   const [removing, setRemoving] = useState<string>()
   const query = search.trim().toLowerCase()
+  const attach = useRef(false)
   const trigger = useRef<HTMLButtonElement>(null)
   const [pending, setPending] = useState<string>()
   const focusMessage = useRef(false)
@@ -67,10 +100,12 @@ export function Projects({ api, runs, visible, show, collapse, collapsed, search
     setFolded(previous => previous.filter(path => path !== repo))
     setConfirm(null)
     setRemoving(undefined)
-    newConversation(repo, defaults)
+    newConversation(repo, defaults, attach.current)
+    attach.current = false
     show()
   }
   function cancelDialog() {
+    attach.current = false
     setPending(undefined)
     trigger.current?.focus()
   }
@@ -85,6 +120,19 @@ export function Projects({ api, runs, visible, show, collapse, collapsed, search
     mutationFn: () => window.banjang.chooseFolder(),
     onSuccess: repo => { if (repo) choose(repo) },
   })
+  useEffect(() => {
+    if (add.isError || (add.isSuccess && !add.data)) {
+      attach.current = false
+      trigger.current?.focus()
+    }
+  }, [add.isError, add.isSuccess, add.data, add.submittedAt])
+  function pick(button: HTMLButtonElement, fromChat: boolean) {
+    if (add.isPending || pending) return
+    trigger.current = button
+    attach.current = fromChat
+    add.mutate()
+  }
+  useImperativeHandle(ref, () => (button: HTMLButtonElement) => pick(button, true))
   const grouped = new Map<string, Conversation[]>([...projects, ''].map(repo => [repo, []]))
   for (const item of conversations) (grouped.get(item.repo) ?? grouped.get('')!).push(item)
   const groups = [...projects, ''].map(repo => {
@@ -111,12 +159,12 @@ export function Projects({ api, runs, visible, show, collapse, collapsed, search
       </label>
       <div className="flex items-center justify-between mt-3 pl-2">
         <h2>프로젝트</h2>
-        <Button ref={trigger} size="icon" variant="ghost" aria-label="프로젝트 추가" title="프로젝트 추가"
-          disabled={add.isPending} onClick={() => add.mutate()}><Plus /></Button>
+        <Button size="icon" variant="ghost" aria-label="프로젝트 추가" title="프로젝트 추가"
+          disabled={add.isPending} onClick={event => pick(event.currentTarget, false)}><Plus /></Button>
       </div>
-      {pending && (
+      {pending && createPortal(
         <ProjectDialog key={pending} api={api} repo={pending} name={folder(pending)}
-          onChange={choose} onClose={cancelDialog} onAdd={defaults => start(pending, defaults)} />
+          onChange={choose} onClose={cancelDialog} onAdd={defaults => start(pending, defaults)} />, document.body
       )}
       {add.error && <p role="alert">{add.error.message}</p>}
       <section aria-label="대화 목록" className="min-h-0 flex-1 overflow-y-auto">
@@ -149,27 +197,30 @@ export function Projects({ api, runs, visible, show, collapse, collapsed, search
                 const { id, title, updatedAt } = item
                 const active = visible && id === activeId
                 return (
-                  <div className="relative group" key={id}>
-                    <button
-                      className="run"
-                      aria-current={active || undefined}
-                      aria-pressed={active}
-                      aria-label={'열기 대화 ' + title}
-                      title={title}
-                      onClick={() => {
-                        setConfirm(null)
-                        useChat.setState({ activeId: id })
-                        show()
-                      }}
-                    >
-                      <span className="flex items-center justify-between gap-2">
-                        <span className="run-title truncate">{title}</span>
-                        <RelativeTime value={updatedAt} />
-                      </span>
-                      <Activity api={api} item={item} runs={runs} />
-                    </button>
+                  <div className="group flex flex-wrap items-center" key={id}>
+                    {editing === id ? <TitleInput item={item} close={() => setEditing(undefined)} /> :
+                      <button
+                        id={'conversation-' + id}
+                        className="run min-w-0 flex-1"
+                        onDoubleClick={() => { setConfirm(null); setEditing(id) }}
+                        aria-current={active || undefined}
+                        aria-pressed={active}
+                        aria-label={'열기 대화 ' + title}
+                        title={title}
+                        onClick={() => {
+                          setConfirm(null)
+                          useChat.setState({ activeId: id })
+                          show()
+                        }}
+                      >
+                        <span className="flex items-center justify-between gap-2">
+                          <span className="run-title truncate">{title}</span>
+                          <RelativeTime value={updatedAt} />
+                        </span>
+                        <Activity api={api} item={item} runs={runs} />
+                      </button>}
                     {confirm === id ? (
-                      <div className="p-2 text-xs rounded-xl border bg-panel mb-2">
+                      <div className="w-full p-2 text-xs rounded-xl border bg-panel mb-2">
                         <p>삭제할까요? 대화만 삭제하며 실행 기록과 진행 중인 실행은 유지됩니다.</p>
                         <div className="flex justify-end gap-1 mt-2">
                           <Button
@@ -187,13 +238,18 @@ export function Projects({ api, runs, visible, show, collapse, collapsed, search
                         </div>
                       </div>
                     ) : (
-                      <button
-                        aria-label={'삭제하기 대화 ' + title}
-                        className="absolute right-1 bottom-1 grid place-items-center size-6 rounded-full text-muted hover:text-ink hover:bg-panel opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
-                        onClick={() => setConfirm(id)}
-                      >
-                        <Trash2 size={14} />
-                      </button>
+                      <div className="flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
+                        <button aria-label={'이름 바꾸기 대화 ' + title}
+                          className="grid place-items-center size-6 rounded-full text-muted hover:text-ink hover:bg-panel"
+                          onClick={() => setEditing(id)}>
+                          <Pencil size={14} />
+                        </button>
+                        <button aria-label={'삭제하기 대화 ' + title}
+                          className="grid place-items-center size-6 rounded-full text-muted hover:text-ink hover:bg-panel"
+                          onClick={() => setConfirm(id)}>
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
                     )}
                   </div>
                 )

@@ -1,3 +1,4 @@
+import { useNames } from './names'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { Api, AgentChoice, AuthMethod } from './api'
@@ -23,7 +24,7 @@ export function AgentDialog({
   api,
   path,
   initial,
-  label = '작업자 AI',
+  label,
   onClose,
 }: {
   api: Api
@@ -32,6 +33,7 @@ export function AgentDialog({
   label?: string
   onClose: (choice?: AgentChoice) => void
 }) {
+  const worker = useNames(state => state.worker)
   const modal = useRef<HTMLDialogElement>(null)
   const status = useAgentStatus(api)
   const kinds = ['claude', 'codex'] as const
@@ -79,7 +81,7 @@ export function AgentDialog({
       >
         <header>
           <h2 id="agent-title" className="font-semibold">
-            {initial ? label + ' 선택' : '새 실행'}
+            {initial ? (label ?? worker + ' AI') + ' 선택' : '새 실행'}
           </h2>
           {path && (
             <p className="mt-1 truncate text-xs text-muted" title={path}>

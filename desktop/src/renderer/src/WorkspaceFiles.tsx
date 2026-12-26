@@ -3,9 +3,10 @@ import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { File, Folder, FolderOpen, RefreshCw } from 'lucide-react'
 import type { Api, Change, Run } from './api'
 import type { Card } from './chatStore'
-import { runDetailQuery } from './runDetailQuery'
+import { revisionSeq, runDetailQuery } from './runDetailQuery'
 import { Button } from './components/ui/button'
 
+const DocumentPreview = lazy(() => import('./DocumentPreview'))
 const Changes = lazy(() => import('./Changes'))
 const Reader = lazy(async () => ({ default: (await import('./Changes')).FileReader }))
 type Opened = { path: string; kind: 'file' | 'diff'; interval: number }
@@ -20,7 +21,7 @@ function listInterval(data?: { changes?: Change[]; truncated: boolean }) {
 }
 
 export function useBrowser(api: Api, runs: Run[], chat: string, project: string,
-  current: string | undefined, visible: boolean, collapse: () => void) {
+  current: string | undefined, visible: boolean, onOpen: (kind: Opened['kind']) => void) {
   const [tab, setTab] = useState(0)
   const active = visible && (tab === 1 || tab === 2)
   const repo = current ? runs.find(run => run.id === current)?.repo ?? '' : project
@@ -42,7 +43,8 @@ export function useBrowser(api: Api, runs: Run[], chat: string, project: string,
   const waiting = state.id === undefined && candidates.some((run, i) =>
     run.id === current && details[i].isPending)
   const cache = useQueryClient()
-  const key = ['workspace', repo, id]
+  const detail = details[candidates.findIndex(run => run.id === id)]?.data
+  const key = ['workspace', repo, id, revisionSeq(detail), detail?.state]
   const common = { retry: false, refetchOnWindowFocus: true, gcTime: 0 }
   const list = useQuery({
     ...common,
@@ -89,8 +91,9 @@ export function useBrowser(api: Api, runs: Run[], chat: string, project: string,
     refresh: () => { void cache.invalidateQueries({ queryKey: key }) },
     open(path: string) {
       const interval = listInterval(list.data)
-      setChoice({ context, id, opened: { path, kind: tab === 1 ? 'file' : 'diff', interval } })
-      collapse()
+      const kind = tab === 1 ? 'file' : 'diff'
+      setChoice({ context, id, opened: { path, kind, interval } })
+      onOpen(kind)
     },
   }
 }
@@ -208,9 +211,18 @@ const reasons = {
   binary: '글자가 아닌 파일입니다.', too_large: '1MB를 넘어 표시할 수 없습니다.',
   invalid_utf8: 'UTF-8로 읽을 수 없는 파일입니다.',
 }
-export function Preview({ browser }: { browser: BrowserState }) {
+export function Preview({ browser, chatRepo, insert }: {
+  browser: BrowserState
+  chatRepo: string
+  insert: (message: string) => boolean
+}) {
   const { opened, label, preview: { data, error } } = browser
-  return <section className="min-h-0 overflow-auto p-4">
+  const blocked = browser.id
+    ? '작업 중인 문서입니다. 먼저 승인하거나 거절한 뒤 프로젝트 원본에서 요청해 주세요.'
+    : browser.repo !== chatRepo ? '이 프로젝트의 대화를 연 뒤 요청해 주세요.' : ''
+  return <section className={opened?.kind === 'file'
+    ? 'flex flex-col flex-1 min-h-0 min-w-0 overflow-hidden p-4'
+    : 'min-h-0 overflow-auto p-4'}>
     <div className="flex items-center justify-between mb-2">
       <span className="truncate">보는 곳 {label} {data?.branch}</span>
       <Refresh browser={browser} />
@@ -218,7 +230,14 @@ export function Preview({ browser }: { browser: BrowserState }) {
     {error ? <Retry error={error} retry={browser.refresh} /> : !data ? <p>불러오는 중…</p> :
       data.reason ? <p>{reasons[data.reason]}</p> :
         <Suspense fallback={<p>불러오는 중…</p>}>
-          {opened?.kind === 'file' ? <Reader key={opened.path} content={data.content ?? ''} />
+          {opened?.kind === 'file' && /\.(md|markdown)$/i.test(opened.path)
+            ? <DocumentPreview key={JSON.stringify([browser.repo, browser.id, opened.path])}
+                path={opened.path} content={data.content ?? ''} blocked={blocked} insert={insert}>
+                <div className="file-source"><Reader content={data.content ?? ''} /></div>
+              </DocumentPreview>
+            : opened?.kind === 'file' ? <div className="file-source">
+                <Reader key={opened.path} content={data.content ?? ''} />
+              </div>
             : <Changes diff={data.content ?? ''} />}
         </Suspense>}
   </section>

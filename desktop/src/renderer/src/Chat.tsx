@@ -1,5 +1,7 @@
-import { runDetailQuery } from './runDetailQuery'
-import { useEffect, useRef, useState } from 'react'
+import { descriptions, roles, useNames } from './names'
+import { Revision, useRevision } from './Revision'
+import { revisionSeq, runDetailQuery } from './runDetailQuery'
+import { useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { useIsFetching, useIsMutating, useMutationState, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { createPortal } from 'react-dom'
 import { ArrowUp, ChevronDown, FileText, Folder, LoaderCircle, Plus } from 'lucide-react'
@@ -38,7 +40,7 @@ function Choice({
         onClick={() => setOpen(true)}
       >
         <span className="truncate">
-          {label === '작업자' ? '작업자 ' : label === '총괄 AI' ? '총괄 ' : ''}<span className="capitalize">{value.kind}</span> {value.model ?? '기본 모델'}
+          <span className="capitalize">{value.kind}</span> {value.model ?? '기본 모델'}
         </span>
         <ChevronDown className="shrink-0" />
       </Button>
@@ -58,6 +60,66 @@ function Choice({
     </>
   )
 }
+
+function AgentSettings({ api, login, disabled }: { api: Api; login: boolean; disabled: boolean }) {
+  const names = useNames()
+  const chat = useChat(activeConversation)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const modal = useRef<HTMLDialogElement>(null)
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (!open) return
+    modal.current?.showModal()
+    modal.current?.querySelector('button')?.focus()
+  }, [open])
+  function close() {
+    modal.current?.close?.()
+    setOpen(false)
+    trigger.current?.focus()
+  }
+  return (
+    <>
+      <Button ref={trigger} size="sm" variant="outline" disabled={disabled} aria-haspopup="dialog"
+        className="max-w-full h-auto min-h-7 flex-wrap" onClick={() => setOpen(true)}>
+        AI 설정{login && <span className="text-waiting">구독 로그인 필요</span>}
+      </Button>
+      {open && (
+        <dialog ref={modal} aria-label="AI 설정"
+          className="m-auto w-96 max-w-[95vw] rounded-xl border bg-panel text-ink"
+          onCancel={event => {
+            if (event.target !== event.currentTarget) return
+            event.preventDefault()
+            close()
+          }}
+          onClick={event => { if (event.target === event.currentTarget) close() }}>
+          <div className="space-y-4 p-5">
+            <h2>AI 설정</h2>
+            {roles.map(role => (
+              <div key={role} className="space-y-1">
+                <strong className="break-all">{names[role]}</strong>
+                <p className="text-xs text-muted">{descriptions[role]}</p>
+                <Choice api={api} label={names[role] + ' AI'} value={chat[role]} disabled={disabled}
+                  change={choice => updateConversation(chat.id, { [role]: choice })} />
+              </div>
+            ))}
+            <Button variant="outline" onClick={close}>닫기</Button>
+          </div>
+        </dialog>
+      )}
+    </>
+  )
+}
+
+const projectExamples = [
+  ['기능 추가하기', '이런 기능을 추가해 줘: '],
+  ['문서 다듬기', 'README를 처음 보는 사람도 이해하기 쉽게 다듬어 줘'],
+  ['오류 고치기', '이런 문제가 있어. 원인을 찾아 고쳐 줘: '],
+  ['프로젝트 알아보기', '이 프로젝트가 무엇을 하는지 쉽게 설명해 줘'],
+]
+const chatExamples = [
+  ['아이디어 정리하기', '이 아이디어를 함께 정리해 줘: '],
+  ['글 다듬기', '이 글을 읽기 쉽게 다듬어 줘: '],
+]
 
 function patchTurn(chatId: string, index: number, patch: Partial<Turn>) {
   updateConversation(chatId, ({ messages }) => ({
@@ -81,6 +143,7 @@ function requestHistory(current: ReturnType<typeof activeConversation>, turns: T
 }
 
 function ContextMenu({ api, busy }: { api: Api; busy: boolean }) {
+  const leadName = useNames(state => state.lead)
   const current = useChat(activeConversation)
   const { id, messages, contextStart, summary, context } = current
   const [open, setOpen] = useState(false)
@@ -95,7 +158,7 @@ function ContextMenu({ api, busy }: { api: Api; busy: boolean }) {
   const basis = used == null ? '사용량 정보 없음' : [
     used.toLocaleString('ko-KR') + ' 토큰',
     capacity ? '한도 ' + capacity.toLocaleString('ko-KR') : '한도 미보고',
-    estimated ? '추정치 (프롬프트 두 글자당 한 토큰)' : '총괄이 보고한 입력량',
+    estimated ? '추정치 (프롬프트 두 글자당 한 토큰)' : leadName + ' 보고 입력량',
     warning ? '압축을 권장합니다' : '',
   ].filter(Boolean).join(' / ')
   const compact = useMutation({
@@ -215,7 +278,7 @@ function useDispatch(api: Api, chatId: string) {
           role: 'assistant', files, cards, text: reply.trim() ? reply : '응답 내용이 없습니다.',
         }],
       }, true)
-      // 보고에 대한 추가 제안을 자동 실행하면 총괄 호출이 무한히 반복될 수 있습니다.
+      // 보고에 대한 추가 제안을 자동 실행하면 답변 요청이 무한히 반복될 수 있습니다.
       if (cards.length && current.repo && current.auto && turns.at(-1)?.kind !== 'report') {
         dispatch(index, cards)
       }
@@ -244,7 +307,11 @@ function describeRun(card: Card, detail: Detail) {
   const reason = events.findLast((event) =>
     event.type === 'state_changed' && ['failed', 'rejected', 'usage_limited'].includes(String(event.payload.to)),
   )?.payload.reason
-  const notes = [...new Set([summary, reason].filter((value) => typeof value === 'string' && value))]
+  const last = events.findLast(event =>
+    event.type === 'state_changed' && event.payload.to === 'awaiting_approval',
+  )?.payload
+  const failure = last?.revision_failed ? '의견대로 고치지 못했습니다. ' + String(last.reason) : undefined
+  const notes = [...new Set([failure, summary, reason].filter((value) => typeof value === 'string' && value))]
   const agent = [card.agent.kind, card.agent.model].filter(Boolean).join(' ')
   return `${card.id} (${card.runId}) / ${agent} / ${outcomes[state]}${gate}\n` +
     Array.from(notes.join('\n') || '요약 없음').slice(0, 1000).join('')
@@ -258,19 +325,39 @@ function ReportWatcher({ api, chatId, index, cards }: {
   const results = useQueries({
     queries: cards.map(({ runId }) => runDetailQuery(api, runId!)),
   })
+  const cache = useQueryClient()
+  const revising = useIsMutating({ mutationKey: ['revise'] })
   useEffect(() => {
-    if (busy || results.some((r) => r.isFetching || r.isError || !r.data || !outcomes[r.data.state])) return
-    // 여러 묶음이 동시에 끝나거나 효과가 다시 실행돼도 최신 기록에서 차례를 확인합니다.
+    if (busy) return
+    // 동시에 끝난 보고도 대화에 하나씩 추가하며, 다시 열면 마지막으로 보고한 의견부터 비교합니다.
     const messages = conversation(chatId)?.messages
-    if (!messages || messages[index]?.reported || messages.at(-1)?.role !== 'assistant') return
+    const source = messages?.[index]
+    if (!messages || !source || messages.at(-1)?.role !== 'assistant') return
+    const ready = source.cards.flatMap((card, i) => {
+      const result = results[i]
+      const detail = result?.data
+      if (!detail || result.isFetching || result.isError || !outcomes[detail.state] ||
+        cache.getQueryData(['detail', card.runId]) !== detail ||
+        (revising && cache.isMutating({ mutationKey: ['revise', card.runId] }))) return []
+      const seq = revisionSeq(detail)
+      if (source.reported && seq <= (card.reportedSeq ?? 0)) return []
+      return [{ card, detail, seq }]
+    })
+    if (!ready.length || (!source.reported && ready.length !== source.cards.length)) return
+    const selected = source.reported ? ready.slice(0, 1) : ready
     const text = [
       '작업 보고',
       '아래 결과를 요약해 주세요. 추가 작업은 제안하지 마세요.',
-      ...cards.map((card, i) => describeRun(card, results[i].data!)),
+      ...selected.map(({ card, detail }) => describeRun(card, detail)),
     ].join('\n\n')
+    const updated = source.cards.map(card => {
+      const entry = selected.find(item => item.card === card)
+      return entry ? { ...card, reportedSeq: entry.seq } : card
+    })
     const turns: Turn[] = [
-      ...messages.map((turn, i) => i === index ? { ...turn, reported: true } : turn),
-      { role: 'user', kind: 'report', source: index, text, cards: [] },
+      ...messages.map((turn, i) => i === index ? { ...turn, reported: true, cards: updated } : turn),
+      { role: 'user', kind: 'report', source: index, text, cards: [],
+        reportRun: source.reported ? selected[0].card.runId : undefined },
     ]
     updateConversation(chatId, { messages: turns }, true)
     send.mutate(turns)
@@ -282,7 +369,7 @@ export function Reports({ api, runs }: { api: Api; runs: Run[] }) {
   const conversations = useChat((state) => state.conversations)
   const ids = new Set(runs.map((run) => run.id))
   return conversations.flatMap(({ id, messages }) => messages.map((turn, index) =>
-    turn.dispatch === 'started' && !turn.reported && turn.cards.length > 0 &&
+    turn.dispatch === 'started' && turn.cards.length > 0 &&
     turn.cards.every((card) => card.runId && ids.has(card.runId)) ? (
       <ReportWatcher key={id + ':' + index} api={api} chatId={id} index={index} cards={turn.cards} />
     ) : null,
@@ -291,6 +378,12 @@ export function Reports({ api, runs }: { api: Api; runs: Run[] }) {
 
 export function MergeAlert({ detail, showPath = false }: { detail: Detail; showPath?: boolean }) {
   const last = detail.events.findLast((event) => event.type === 'state_changed')?.payload
+  if (detail.state === 'awaiting_approval' && last?.revision_failed) {
+    return <div role="alert" className="min-w-0 whitespace-pre-wrap break-all text-failure">
+      <p>의견대로 고치지 못했습니다. 지금까지 바뀐 내용은 남아 있습니다.</p>
+      <p>{String(last.reason ?? '')}</p>
+    </div>
+  }
   if (detail.state !== 'awaiting_approval' || last?.from !== 'merging' || last.to !== 'awaiting_approval')
     return null
   const path = showPath && detail.events.findLast((event) => event.type === 'worktree_created')?.payload.path
@@ -324,7 +417,8 @@ function Decision({ api, id, view, inline = false }: {
   api: Api; id: string; view: (id: string) => void; inline?: boolean
 }) {
   const cache = useQueryClient()
-  const detail = useQuery(runDetailQuery(api, id, !inline))
+  const revision = useRevision(id)
+  const detail = useQuery(runDetailQuery(api, id))
   const action = useMutation({
     mutationFn: (choice: 'approve' | 'reject') =>
       api.action(id, choice, choice === 'reject' ? '대화에서 거절' : undefined),
@@ -336,19 +430,26 @@ function Decision({ api, id, view, inline = false }: {
   })
   const state = detail.data?.state ?? action.data?.state
   const merging = state === 'merging' || (action.isPending && action.variables === 'approve')
+  const progress = state === 'implementing' ? '작업 중…' : state === 'testing' ? '테스트 중…'
+    : state === 'reviewing' ? '검토 중…' : null
   if (inline && state !== 'awaiting_approval' && !merging)
-    return <Button variant="outline" onClick={() => view(id)}>보기</Button>
+    return <>
+      {progress && <span role="status">{progress}</span>}
+      <Button variant="outline" onClick={() => view(id)}>보기</Button>
+    </>
   return (
     <div className="flex flex-wrap items-center gap-2 text-xs">
       {!inline && <><code className="break-all">{id}</code><span>{!merging && state && outcomes[state]}</span></>}
+      {progress && <span role="status">{progress}</span>}
       {merging && <span role="status">병합 전 테스트 및 병합 중…</span>}
       <Button size="sm" variant="outline" onClick={() => view(id)}>변경 보기</Button>
       {state === 'awaiting_approval' && (
         <>
           <NextTaskNotice api={api} id={id} />
           {!action.isPending && detail.data && <MergeAlert detail={detail.data} />}
-          <Button size="sm" disabled={action.isPending} onClick={() => action.mutate('approve')}>승인</Button>
-          <Button size="sm" variant="outline" disabled={action.isPending} onClick={() => action.mutate('reject')}>거절</Button>
+          <Button size="sm" disabled={action.isPending || revision.blocked} onClick={() => action.mutate('approve')}>승인</Button>
+          <Revision api={api} id={id} disabled={action.isPending} control={revision} />
+          <Button size="sm" variant="outline" disabled={action.isPending || revision.blocked} onClick={() => action.mutate('reject')}>거절</Button>
         </>
       )}
       {(action.error || detail.error) && <span role="alert">{(action.error ?? detail.error)?.message}</span>}
@@ -356,25 +457,48 @@ function Decision({ api, id, view, inline = false }: {
   )
 }
 
+export type DraftInput = { focus: () => void; append: (message: string) => boolean }
+
 export function Chat({
+  addProject,
+  ref,
   api,
   view,
   actions,
   show,
   visible,
+  fileOpen,
   renderStatus,
 }: {
   api: Api
+  addProject: (trigger: HTMLButtonElement) => void
   actions: HTMLDivElement | null
   show: () => void
   view: (id: string) => void
+  ref?: React.Ref<DraftInput>
   renderStatus: (id: string, ordered: boolean) => React.ReactNode
+  fileOpen: boolean
   visible: boolean
 }) {
   const { id: chatId, repo, path, lead, worker, auto, messages, contextStart, summary } = useChat(activeConversation)
+  const names = useNames()
+  const noProjects = useChat(state => !state.projects.length)
+  const welcome = noProjects && !repo && !messages.length
+  const folderTrigger = useRef<HTMLButtonElement>(null)
   const storageWarning = useStorageWarning()
   const [draft, setDraft] = useState('')
   const input = useRef<HTMLTextAreaElement>(null)
+  const focusDraft = useRef(false)
+  useImperativeHandle(ref, () => ({
+    focus: () => input.current?.focus(),
+    append(message: string) {
+      const next = draft ? draft + '\n\n' + message : message
+      if (next.length > 8000) return false
+      setDraft(next)
+      focusDraft.current = true
+      return true
+    },
+  }), [draft])
   const log = useRef<HTMLDivElement>(null)
   const savedScroll = useRef<number | null>(null)
   const wasVisible = useRef(visible)
@@ -425,14 +549,16 @@ export function Chat({
   function sendBlockReason() {
     if (choosingFolder) return '폴더를 선택하고 있습니다.'
     if (picking) return '순서표를 선택하고 있습니다.'
-    if (sending) return '총괄의 답변을 기다리고 있습니다.'
-    if (status.isPending || status.isFetching) return '총괄의 로그인을 확인하고 있습니다.'
-    if (!available(lead)) return '구독으로 로그인한 총괄 AI를 선택하세요.'
+    if (sending) return names.lead + ' 답변을 기다리고 있습니다.'
+    if (status.isPending || status.isFetching) return names.lead + ' 로그인을 확인하고 있습니다.'
+    if (!available(lead)) return '구독으로 로그인한 ' + names.lead + ' AI를 선택하세요.'
     if (unanswered) return '이전 메시지를 다시 시도하거나 새 대화를 시작하세요.'
     return ''
   }
   const reason = sendBlockReason()
   const blocked = !!reason
+  const askHelp = names.worker + '에게 맡기기 전에 확인해요'
+  const autoHelp = '확인 없이 바로 맡겨요'
   const folderButton = (
     <Button
       variant={repo ? 'ghost' : 'default'}
@@ -440,7 +566,8 @@ export function Chat({
       className="min-w-0 max-w-48"
       title={repo || undefined}
       disabled={picking || (!!repo && !!messages.length)}
-      onClick={() => folder.mutate()}
+      ref={folderTrigger}
+      onClick={event => messages.length ? folder.mutate() : addProject(event.currentTarget)}
     >
       <Folder />
       <span className="truncate">
@@ -469,14 +596,25 @@ export function Chat({
   useEffect(() => {
     if (visible && log.current) {
       log.current.scrollTop = !wasVisible.current && savedScroll.current !== null
-        ? savedScroll.current : log.current.scrollHeight
+        ? savedScroll.current : messages.length ? log.current.scrollHeight : 0
       savedScroll.current = log.current.scrollTop
     }
     wasVisible.current = visible
   }, [visible, messages.length, sending, contextStart, summary])
   useEffect(() => {
-    if (visible && !blocked) input.current?.focus()
-  }, [visible, blocked])
+    if (!visible || fileOpen || blocked || document.querySelector('dialog[open]')) return
+    if (!document.activeElement?.matches('[aria-label="대화 이름"]')) input.current?.focus()
+  }, [visible, blocked, fileOpen])
+  useEffect(() => {
+    if (folder.isError || (folder.isSuccess && !folder.data)) folderTrigger.current?.focus()
+  }, [folder.isError, folder.isSuccess, folder.data, folder.submittedAt])
+  useEffect(() => {
+    if (visible && focusDraft.current) {
+      input.current?.focus()
+      input.current?.setSelectionRange(draft.length, draft.length)
+      focusDraft.current = false
+    }
+  }, [visible, draft])
   function submit() {
     if (blocked || !draft.trim() || conversation(chatId)?.messages !== messages) return
     const turns = [...messages, { role: 'user' as const, text: draft, cards: [] }]
@@ -485,7 +623,7 @@ export function Chat({
     send.mutate(turns)
   }
   return (
-    <section aria-label="총괄 대화" className="flex flex-col h-full min-h-0">
+    <section aria-label={names.lead + ' 대화'} className="flex flex-col h-full min-h-0">
       {actions &&
         createPortal(
           <Button
@@ -514,12 +652,38 @@ export function Chat({
       }} className="flex-1 min-h-0 overflow-y-auto px-6 py-8">
         <div className="mx-auto max-w-[760px] space-y-5">
           {!messages.length && (
-            <div className="py-12 text-center space-y-2">
-              <h1>어떤 작업을 맡기시겠어요?</h1>
-              <p className="text-muted">
-                {repo ? '총괄은 폴더를 읽고 작업을 제안합니다.' : '폴더 없이도 질문할 수 있습니다.'}
-              </p>
-              {!repo && folderButton}
+            <div className="space-y-4 py-4 text-center">
+              <h1>{welcome ? '무엇을 도와드릴까요?' : '어떤 작업을 맡기시겠어요?'}</h1>
+              {welcome ? (
+                <>
+                  <div className="flex flex-wrap justify-center gap-3">
+                    {roles.map(role => (
+                      <div key={role} className="card p-3">
+                        <strong className="break-all">{names[role]}</strong>
+                        <p className="text-muted">{descriptions[role]}</p>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap justify-center gap-2">
+                    <Button onClick={event => addProject(event.currentTarget)}>프로젝트 폴더 고르기</Button>
+                    <Button variant="outline" onClick={() => input.current?.focus()}>그냥 대화하기</Button>
+                  </div>
+                </>
+              ) : (
+                <p className="text-muted">
+                  {repo ? <><strong>{names.lead}</strong> — 폴더를 읽고 작업을 제안해요.</> : '폴더 없이도 질문할 수 있습니다.'}
+                </p>
+              )}
+              {!draft && (
+                <div className="flex flex-wrap justify-center gap-2">
+                  {(repo ? projectExamples : chatExamples).map(([label, text]) => (
+                    <Button key={label} size="sm" variant="outline" onClick={() => {
+                      focusDraft.current = true
+                      setDraft(text)
+                    }}>{label}</Button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
           <div role="log" aria-live="polite" className="space-y-7 leading-6">
@@ -534,10 +698,12 @@ export function Chat({
                       : ''
                   }
                 >
-                  <p className="sr-only">{role === 'user' ? '사용자' : '총괄'}</p>
+                  <p className="sr-only">{role === 'user' ? '사용자' : names.lead}</p>
                   <p className="whitespace-pre-wrap break-words">{text}</p>
                   {kind === 'report' && source !== undefined && messages[source]?.cards.map(({ runId }) =>
-                    runId && <Decision key={runId} api={api} id={runId} view={view} />,
+                    runId && (!messages[index].reportRun || messages[index].reportRun === runId) &&
+                    !messages.slice(index + 1).some(turn => turn.reportRun === runId) &&
+                    <Decision key={runId} api={api} id={runId} view={view} />,
                   )}
                 </div>
                 {role === 'assistant' && (
@@ -545,6 +711,7 @@ export function Chat({
                 )}
                 {cards.some((card) => !card.runId) && (
                   <div className="flex flex-wrap items-center gap-2 text-sm">
+                    {!auto && stage !== 'starting' && <p className="w-full">내용을 확인하고 시작해 주세요.</p>}
                     {workflowButton}
                   </div>
                 )}
@@ -571,7 +738,7 @@ export function Chat({
                       dispatch(index, cards.filter((card) => !card.runId))
                     }}
                   >
-                    모두 실행 (동시 2개)
+                    모두 시작 (한 번에 2개씩)
                   </Button>
                 )}
                 {!!cards.length && (
@@ -605,7 +772,7 @@ export function Chat({
                           />
                           <div className="flex flex-wrap items-center gap-2">
                             <Choice
-                              label="작업자 AI"
+                              label={names.worker + ' AI'}
                               api={api}
                               value={card.agent}
                               disabled={locked}
@@ -620,7 +787,7 @@ export function Chat({
                                 start.mutate({ index, card })
                               }}
                             >
-                              {card.runId ? '실행됨' : locked ? '시작 중…' : '실행'}
+                              {card.runId ? '시작됨' : locked ? '시작 중…' : '시작'}
                             </Button>}
                             {card.runId && (
                               <>
@@ -664,7 +831,7 @@ export function Chat({
             {sending && (
               <p className="flex items-center gap-2 text-muted">
                 <LoaderCircle size={14} className="motion-safe:animate-spin" />
-                총괄이 생각하는 중…
+                {names.lead} 생각 중…
               </p>
             )}
           </div>
@@ -709,25 +876,18 @@ export function Chat({
             />
             <div className="relative flex flex-wrap items-center justify-end gap-2 mt-2">
               <ContextMenu api={api} busy={sending || starting || picking || unanswered} />
-              <Choice
-                label="총괄 AI"
-                api={api}
-                value={lead}
-                change={(lead) => updateConversation(chatId, { lead })}
-                disabled={sending}
-              />
-              <Button
-                size="sm"
-                variant="outline"
-                aria-label="자동 맡기기"
-                aria-pressed={auto}
-                disabled={sending}
-                onClick={() => updateConversation(chatId, { auto: !auto })}
-              >
-                자동 맡기기 {auto ? '켜짐' : '꺼짐'}
-              </Button>
-              <Choice label="작업자" api={api} value={worker} disabled={sending}
-                change={(worker) => updateConversation(chatId, { worker })} />
+              <div role="group" aria-label="시작 방식" className="flex flex-wrap justify-end gap-1">
+                {[false, true].map(value => (
+                  <Button key={String(value)} size="sm" variant={auto === value ? 'default' : 'outline'}
+                    aria-pressed={auto === value} disabled={sending}
+                    title={value ? autoHelp : askHelp}
+                    onClick={() => updateConversation(chatId, { auto: value })}>
+                    {value ? '바로 시작' : '물어보고 시작'}
+                  </Button>
+                ))}
+              </div>
+              <AgentSettings api={api} disabled={sending}
+                login={!status.isPending && (!available(lead) || !available(worker))} />
               <Button
                 aria-label="전송"
                 title="전송"
@@ -741,6 +901,7 @@ export function Chat({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 mt-2 text-muted text-xs">
+            <p className="w-full break-words">{auto ? autoHelp : askHelp}</p>
             {folderButton}
             {repo && !path && <ProjectTestButton key={repo} api={api} repo={repo} />}
             {!repo && <span>폴더 없이 일반 대화 중, 작업을 맡기려면 폴더를 고르세요</span>}

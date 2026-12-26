@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react'
+import { defaults, descriptions as roleHelp, roles, saveNames, useNames } from './names'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAgentStatus } from './AgentDialog'
 import { Button } from './components/ui/button'
@@ -12,7 +13,7 @@ const descriptions = {
   subscription: ['연결됨', '구독 계정으로 사용 중입니다.', 'text-success'],
   not_logged_in: ['로그인 필요', '구독 계정으로 로그인해 주세요.', 'text-waiting'],
   not_installed: ['설치 필요', '설치한 뒤 다시 확인해 주세요.', 'text-failure'],
-  api_key: ['API 키 사용 중', '별도 요금이 나올 수 있어 반장에서는 실행하지 않습니다.', 'text-failure'],
+  api_key: ['API 키 사용 중', '별도 요금이 나올 수 있어 이 앱에서는 실행하지 않습니다.', 'text-failure'],
   unknown: ['확인 필요', '로그인 상태를 다시 확인해 주세요.', 'text-waiting'],
 }
 
@@ -103,6 +104,37 @@ function AgentCard({ api, progress }: { api: Api; progress: ReturnType<typeof us
   )
 }
 
+function RoleNames() {
+  const names = useNames()
+  const [error, setError] = useState(false)
+  return (
+    <section className="card space-y-3 p-4">
+      <h2>부르는 이름</h2>
+      {roles.map(role => (
+        <div key={role}>
+          <label htmlFor={'name-' + role}>{defaults[role]} 이름</label>
+          <input key={names[role]} id={'name-' + role} defaultValue={names[role]}
+            aria-describedby={'help-' + role} className="my-1 h-8 w-full rounded-full border bg-panel px-3"
+            onBlur={event => {
+              const input = event.currentTarget
+              setError(!saveNames({ ...names, [role]: input.value }))
+              input.value = useNames.getState()[role]
+            }}
+            onKeyDown={event => {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229)
+                event.currentTarget.blur()
+            }} />
+          <p id={'help-' + role} className="text-xs text-muted">{roleHelp[role]}</p>
+        </div>
+      ))}
+      {error && <p role="alert">두 이름을 다르게 정해 주세요.</p>}
+      <Button variant="outline" onClick={() => { saveNames(defaults); setError(false) }}>
+        기본 이름으로 되돌리기
+      </Button>
+    </section>
+  )
+}
+
 export function Settings({ api, tab, select }: { api: Api; tab: Tab | null; select: (tab: Tab) => void }) {
   const theme = useTheme()
   const menu = useRef<HTMLDivElement>(null)
@@ -128,16 +160,19 @@ export function Settings({ api, tab, select }: { api: Api; tab: Tab | null; sele
         className="overflow-auto flex-1 bg-baseplate p-4">
         <div className="mx-auto max-w-xl space-y-3">
           {tab === '화면' ?
-            <fieldset className="card p-4">
-              <legend className="sr-only">화면 모드</legend>
-              {(['light', 'dark'] as const).map((value) => (
-                <label key={value} className="inline-flex gap-2 mr-5 cursor-pointer">
-                  <input type="radio" name="theme" checked={theme === value}
-                    onChange={() => chooseTheme(value)} />
-                  {value === 'light' ? '라이트' : '다크'}
-                </label>
-              ))}
-            </fieldset> :
+            <>
+              <fieldset className="card p-4">
+                <legend className="sr-only">화면 모드</legend>
+                {(['light', 'dark'] as const).map((value) => (
+                  <label key={value} className="inline-flex gap-2 mr-5 cursor-pointer">
+                    <input type="radio" name="theme" checked={theme === value}
+                      onChange={() => chooseTheme(value)} />
+                    {value === 'light' ? '라이트' : '다크'}
+                  </label>
+                ))}
+              </fieldset>
+              <RoleNames />
+            </> :
             <>
               <AgentCard progress={claude} api={api} />
               <AgentCard progress={codex} api={api} />

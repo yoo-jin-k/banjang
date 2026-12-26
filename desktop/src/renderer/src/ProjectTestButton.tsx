@@ -123,7 +123,7 @@ function TestDialog({ api, repo, data, close }: Props & { data: ProjectTests; cl
             onChange={(event) => setSetup(event.target.value)}
           />
           <p id="setup-help" className="text-xs text-muted">
-            반장이 깨끗한 작업 트리에서 구현 전과 매 테스트 전에 실행합니다.
+            이 앱이 깨끗한 작업 트리에서 구현 전과 매 테스트 전에 실행합니다.
           </p>
         </div>
         <p>테스트 없이 진행하면 사람의 승인만으로 병합합니다.</p>

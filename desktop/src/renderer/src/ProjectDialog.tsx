@@ -1,3 +1,4 @@
+import { useNames } from './names'
 import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAgentStatus, warnings } from './AgentDialog'
@@ -28,6 +29,8 @@ function agent(value: string): AgentChoice {
 }
 
 export function ProjectDialog({ api, repo, name, onChange, onClose, onAdd }: Props) {
+  const names = useNames()
+  const [expanded, setExpanded] = useState(false)
   const modal = useRef<HTMLDialogElement>(null)
   const submitting = useRef(false)
   const cache = useQueryClient()
@@ -88,8 +91,19 @@ export function ProjectDialog({ api, repo, name, onChange, onClose, onAdd }: Pro
   const blocked = busy || tests.isPending || tests.isFetching || missing
   useEffect(() => {
     modal.current?.showModal()
-    modal.current?.querySelector('select')?.focus()
+    modal.current?.querySelector('button')?.focus()
   }, [])
+
+  const loginIssue = !status.isPending && (status.isError ||
+    [lead, worker].some(value => method(agent(value).kind) !== 'subscription'))
+  useEffect(() => {
+    if (loginIssue || missing || save.error) setExpanded(true)
+  }, [loginIssue, missing, save.error])
+  useEffect(() => {
+    const dialog = modal.current
+    if (dialog && document.activeElement === dialog.querySelector('button'))
+      dialog.querySelector<HTMLInputElement>('#project-command')?.focus()
+  }, [data, tests.isFetching])
 
   function cancel() {
     if (busy || submitting.current) return
@@ -118,34 +132,9 @@ export function ProjectDialog({ api, repo, name, onChange, onClose, onAdd }: Pro
           </Button>
         </div>
         {change.error && <p role="alert" className="text-failure">{change.error.message}</p>}
-        {chatOnly ? (
+        {chatOnly && (
           <p>Git 저장소가 아니라 대화만 할 수 있습니다. 작업을 맡기려면 Git 저장소 폴더가 필요합니다.</p>
-        ) : (
-          <div>
-            기준 브랜치 <strong className="break-all">{files.isPending ? '확인 중…' : files.data?.branch || '확인할 수 없음'}</strong>
-            <p className={hint}>지금 열린 브랜치에서 작업을 시작하고, 승인하면 이 브랜치로 합칩니다.</p>
-          </div>
         )}
-        <div className="grid grid-cols-2 gap-3">
-          {(['lead', 'worker'] as const).map(role => {
-            const value = role === 'lead' ? lead : worker
-            const auth = method(agent(value).kind)
-            return (
-              <div key={role}>
-                <label htmlFor={'project-' + role}>{role === 'lead' ? '총괄 AI' : '작업자 AI'}</label>
-                <select id={'project-' + role} className={field} value={value} disabled={busy}
-                  onChange={event => setChoices({ ...choices, [role]: event.target.value })}>
-                  {presets.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-                </select>
-                {auth !== 'subscription' && (
-                  <p className="text-xs text-waiting">
-                    {auth ? warnings[auth] : status.isPending ? '확인 중…' : '로그인 확인 불가'}
-                  </p>
-                )}
-              </div>
-            )
-          })}
-        </div>
         {!chatOnly && (tests.isPending || tests.isFetching ? (
           <p role="status">테스트 설정 확인 중…</p>
         ) : tests.error ? (
@@ -164,19 +153,54 @@ export function ProjectDialog({ api, repo, name, onChange, onClose, onAdd }: Pro
               <input id="project-command" aria-describedby="command-help" className={field}
                 disabled={busy} value={command} onChange={event => setCommand(event.target.value)} />
               <p id="command-help" className={hint}>
-                npm test처럼 셸 연산자 없이 한 줄로 입력하세요. 종료 코드가 0이면 통과합니다.{' '}
+                일이 끝나면 이 명령으로 제대로 됐는지 확인해요. 잘 모르면 그대로 두세요. npm test처럼 셸 연산자 없이 한 줄로 입력하세요. 종료 코드가 0이면 통과합니다.{' '}
                 {data?.configured ? '비워 두면 저장된 설정을 유지합니다.' : '비워 두면 첫 작업을 맡길 때 다시 묻습니다.'}
               </p>
             </div>
+          </>
+        ))}
+        {!expanded && suggestion?.setup && setup.trim() && (
+          <p className="break-all text-xs text-muted">준비 명령도 함께 저장됩니다. <code>{setup}</code></p>
+        )}
+        <Button type="button" variant="outline" aria-expanded={expanded} aria-controls="project-details"
+          onClick={() => setExpanded(!expanded)}>자세히</Button>
+        <div id="project-details" hidden={!expanded} className="space-y-3">
+          {!chatOnly && (
+            <div>
+              기준 브랜치 <strong className="break-all">{files.isPending ? '확인 중…' : files.data?.branch || '확인할 수 없음'}</strong>
+              <p className={hint}>지금 열린 브랜치에서 작업을 시작하고, 승인하면 이 브랜치로 합칩니다.</p>
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            {(['lead', 'worker'] as const).map(role => {
+              const value = role === 'lead' ? lead : worker
+              const auth = method(agent(value).kind)
+              return (
+                <div key={role}>
+                  <label htmlFor={'project-' + role}>{names[role] + ' AI'}</label>
+                  <select id={'project-' + role} className={field} value={value} disabled={busy}
+                    onChange={event => setChoices({ ...choices, [role]: event.target.value })}>
+                    {presets.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                  </select>
+                  {auth !== 'subscription' && (
+                    <p className="text-xs text-waiting">
+                      {auth ? warnings[auth] : status.isPending ? '확인 중…' : '로그인 확인 불가'}
+                    </p>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          {data && !tests.isFetching && !tests.error && (
             <div>
               <label htmlFor="project-setup">준비 명령 (선택)</label>
               <input id="project-setup" aria-describedby="project-setup-help" className={field}
                 disabled={busy} value={setup} onChange={event => setSetup(event.target.value)} />
-              <p id="project-setup-help" className={hint}>반장이 깨끗한 작업 트리에서 구현 전과 매 테스트 전에 실행합니다.</p>
+              <p id="project-setup-help" className={hint}>이 앱이 깨끗한 작업 트리에서 구현 전과 매 테스트 전에 실행합니다.</p>
               {missing && <p role="alert" className="text-failure">준비 명령을 사용하려면 테스트 명령도 입력해 주세요.</p>}
             </div>
-          </>
-        ))}
+          )}
+        </div>
         {save.error && <p role="alert" className="text-failure">{save.error.message}</p>}
         <div className="flex justify-end gap-2">
           <Button type="button" variant="ghost" disabled={busy} onClick={cancel}>취소</Button>

@@ -116,6 +116,8 @@ export function createApi({ port, token }: Connection) {
     status: () => request<Status>('/status'),
     list: () => request<Run[]>('/runs'),
     detail: (id: string) => request<Detail>(route(id)),
+    revise: (id: string, feedback: string) =>
+      request<Result>(route(id) + '/revise', { feedback }),
     diff: (id: string) => request<{ diff: string }>(route(id) + '/diff'),
     compact: (body: ChatRequest) => request<{ summary: string; context: ContextUsage }>('/chat/compact', body),
     chat: (body: ChatRequest) => request<ChatReply>('/chat', body),

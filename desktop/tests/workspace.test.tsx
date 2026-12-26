@@ -4,6 +4,7 @@ import { within, fireEvent, cleanup, render, screen, waitFor } from '@testing-li
 import userEvent from '@testing-library/user-event'
 import { QueryClientProvider, QueryClient } from '@tanstack/react-query'
 import { afterEach, test, vi, expect } from 'vitest'
+import { defaults, readNames, saveNames, useNames } from '../src/renderer/src/names'
 import { restoreTheme } from '../src/renderer/src/theme'
 import { Workspace } from '../src/renderer/src/App'
 import { changeInterval } from '../src/renderer/src/WorkspaceFiles'
@@ -23,7 +24,7 @@ test('변경이 100개를 넘거나 목록이 잘리면 자동 조회 간격을 
 })
 
 function chatArea() {
-  return within(screen.getByRole('region', { name: '총괄 대화' }))
+  return within(screen.getByRole('region', { name: '반장 대화' }))
 }
 
 async function openPanel(user: ReturnType<typeof userEvent.setup>) {
@@ -38,6 +39,8 @@ function currentChat() {
 
 afterEach(() => {
   cleanup()
+  useNames.setState(defaults)
+  localStorage.removeItem('banjang-names')
   useChat.setState(useChat.getInitialState(), true)
   useChat.persist.clearStorage()
   localStorage.removeItem('banjang-chat')
@@ -337,7 +340,7 @@ async function openChoice(method = 'subscription') {
   return { user, sent, trigger }
 }
 
-test('작업자를 전환하고 직접 입력을 검사한 뒤 취소하면 실행하지 않는다', async () => {
+test('일꾼을 전환하고 직접 입력을 검사한 뒤 취소하면 실행하지 않는다', async () => {
   const { user, sent, trigger } = await openChoice()
   expect(screen.getByRole('option', { name: 'haiku' })).toBeInTheDocument()
   await user.click(screen.getByRole('radio', { name: 'Codex' }))
@@ -351,7 +354,7 @@ test('작업자를 전환하고 직접 입력을 검사한 뒤 취소하면 실�
   expect(sent).not.toHaveBeenCalled()
 })
 
-test.each(['', 'sample-1.2:test'])('로그인된 작업자와 모델 %s을 전송한다', async (model) => {
+test.each(['', 'sample-1.2:test'])('로그인된 일꾼과 모델 %s을 전송한다', async (model) => {
   const { user, sent } = await openChoice('not_logged_in')
   expect(screen.getByRole('radio', { name: 'Claude' })).toBeDisabled()
   expect(screen.getByRole('radio', { name: 'Codex' })).toBeChecked()
@@ -391,6 +394,13 @@ function openChat(
     projectTests,
     pendingStatus,
   )
+}
+
+async function confirmProject(user: ReturnType<typeof userEvent.setup>) {
+  const dialog = within(await screen.findByRole('dialog', { name: '프로젝트 추가' }))
+  const add = dialog.getByRole('button', { name: '추가' })
+  await waitFor(() => expect(add).toBeEnabled())
+  await user.click(add)
 }
 
 test('일반 대화에서 폴더를 고르면 다음 요청부터 기존 대화와 폴더를 함께 보낸다', async () => {
@@ -433,21 +443,24 @@ test('폴더만으로 대화하고 순서표를 골라 편집한 카드를 실�
   })
   const input = screen.getByLabelText('메시지')
   expect(input).toBeEnabled()
+  expect(screen.getByText('물어보고 시작')).toHaveAttribute('aria-pressed', 'true')
   await user.type(input, '계획')
   expect(input).toHaveValue('계획')
   const send = screen.getByRole('button', { name: '전송' })
   await waitFor(() => expect(send).toBeEnabled())
   expect(sent).not.toHaveBeenCalled()
   await user.click(screen.getAllByRole('button', { name: '폴더 고르기 (선택)' })[0])
+  await confirmProject(user)
   await chatArea().findByTitle('/work/sample')
   await waitFor(() => expect(send).toBeEnabled())
   fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
   fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })
   expect(input).toHaveValue('계획')
   expect(sent).not.toHaveBeenCalled()
-  await user.click(screen.getByRole('button', { name: /자동 맡기기/ }))
+  await user.click(screen.getByRole('button', { name: '물어보고 시작' }))
   await user.type(input, '{Enter}')
   expect(await screen.findByText('제안입니다')).toBeVisible()
+  expect(screen.getByText('내용을 확인하고 시작해 주세요.')).toBeVisible()
   const agent = { kind: 'claude', model: 'sonnet' }
   expect(sent).toHaveBeenCalledWith('/api/chat', {
     chat_id: currentChat().id,
@@ -459,14 +472,14 @@ test('폴더만으로 대화하고 순서표를 골라 편집한 카드를 실�
   expect(chatArea().getByTitle('/work/sample')).toBeDisabled()
   expect(screen.getByText('테스트 명령 정하기')).toBeVisible()
   expect(sent).toHaveBeenCalledTimes(1)
-  expect(within(screen.getByRole('article')).getByText('실행')).toBeEnabled()
+  expect(within(screen.getByRole('article')).getByText('시작')).toBeEnabled()
   await user.click(screen.getByText('순서표 고르기'))
   await screen.findByText('순서표 바꾸기')
   const instruction = screen.getByLabelText('fix 지시문')
   await user.clear(instruction)
   await user.type(instruction, '수정본')
-  await user.click(within(screen.getByRole('article')).getByRole('button', { name: '실행' }))
-  expect(await screen.findByText('실행됨')).toBeDisabled()
+  await user.click(within(screen.getByRole('article')).getByRole('button', { name: '시작' }))
+  expect(await screen.findByText('시작됨')).toBeDisabled()
   expect(sent).toHaveBeenCalledWith('/api/runs', {
     workflow_path: '/plans/test.yaml',
     repo: '/work/sample',
@@ -489,6 +502,7 @@ test('대화 오류 후 같은 메시지를 다시 보내고 새 대화에서도
       : Response.json({ reply: '성공', tasks: [] })
   })
   await user.click(screen.getAllByRole('button', { name: '폴더 고르기 (선택)' })[0])
+  await confirmProject(user)
   await chatArea().findByTitle('/work/sample')
   await user.type(screen.getByLabelText('메시지'), '요청{Enter}')
   expect(await screen.findByRole('alert')).toHaveTextContent('응답 실패')
@@ -544,7 +558,7 @@ test('저장한 설정과 실행 카드를 복원하고 손상된 값은 무시�
   const legacy = { ...saved, repo: undefined }
   localStorage.setItem('banjang-chat', JSON.stringify({ state: legacy }))
   await useChat.persist.rehydrate()
-  expect(currentChat()).toMatchObject({ ...saved, repo: '', title: '질문' })
+  expect(currentChat()).toMatchObject({ ...saved, repo: '', title: '질문', auto: true })
   expect(localStorage.getItem('banjang-chat')).toBeNull()
   expect(localStorage.getItem('banjang-chats')).toBeTruthy()
   updateConversation(currentChat().id, { ...saved, path: '' })
@@ -577,19 +591,20 @@ test('카드 실행이 실패하면 오류를 표시하고 다시 실행할 수 
       : Response.json({ id: 'abc', state: 'created' })
   })
   await user.click(screen.getAllByRole('button', { name: '폴더 고르기 (선택)' })[0])
+  await confirmProject(user)
   await chatArea().findByTitle('/work/sample')
-  await user.click(screen.getByRole('button', { name: /자동 맡기기/ }))
+  await user.click(screen.getByRole('button', { name: '물어보고 시작' }))
   await user.type(screen.getByLabelText('메시지'), '요청{Enter}')
   const card = within(await screen.findByRole('article'))
   await user.click(screen.getByText('순서표 고르기'))
-  await waitFor(() => expect(card.getByText('실행')).toBeEnabled())
-  await user.click(card.getByText('실행'))
+  await waitFor(() => expect(card.getByText('시작')).toBeEnabled())
+  await user.click(card.getByText('시작'))
   expect(await card.findByRole('alert')).toHaveTextContent('실행 실패')
-  await user.click(card.getByText('실행'))
-  expect(await card.findByText('실행됨')).toBeDisabled()
+  await user.click(card.getByText('시작'))
+  expect(await card.findByText('시작됨')).toBeDisabled()
 })
 
-const allLabel = '모두 실행 (동시 2개)'
+const allLabel = '모두 시작 (한 번에 2개씩)'
 
 function seedCards() {
   const agent = { kind: 'claude' as const, model: 'sonnet' }
@@ -643,7 +658,7 @@ test('미실행 카드의 편집 내용만 보내고 접수 중 중복 실행을
   await user.clear(input)
   expect(all).toBeDisabled()
   await user.type(input, '수정본')
-  await user.click(two.getByRole('button', { name: /작업자 AI/ }))
+  await user.click(two.getByRole('button', { name: /일꾼 AI/ }))
   await user.click(screen.getByRole('radio', { name: 'Codex' }))
   const apply = screen.getByRole('button', { name: '적용' })
   await waitFor(() => expect(apply).toBeEnabled())
@@ -669,7 +684,7 @@ test('미실행 카드의 편집 내용만 보내고 접수 중 중복 실행을
       ],
     }),
   )
-  expect(await two.findByText('실행됨')).toBeDisabled()
+  expect(await two.findByText('시작됨')).toBeDisabled()
   expect(await two.findByText('승인 대기')).toHaveClass('text-waiting')
   expect(three.getByText('실패')).toHaveClass('text-failure')
   expect(screen.getByText('old')).toBeVisible()
@@ -686,11 +701,11 @@ test('모두 실행이 실패해도 지시문과 기존 실행을 유지하고 �
   await user.click(all)
   expect(await screen.findByRole('alert')).toHaveTextContent('구독 확인 실패')
   expect(screen.getByLabelText('two 지시문')).toHaveValue('둘째')
-  expect(screen.getByText('실행됨')).toBeDisabled()
+  expect(screen.getByText('시작됨')).toBeDisabled()
   expect(screen.getByText('old')).toBeVisible()
   expect(all).toBeEnabled()
   const card = within(screen.getByRole('article', { name: 'three' }))
-  expect(card.getByText('실행')).toBeEnabled()
+  expect(card.getByText('시작')).toBeEnabled()
 })
 
 test('화면 선택 아이콘으로 실행과 대화를 오간다', async () => {
@@ -767,10 +782,11 @@ test('작업 패널에는 맡긴 카드만 표시하고 클릭하면 해당 실�
   expect(await screen.findByRole('heading', { name: other.task })).toBeVisible()
 })
 
-test('입력창의 총괄 선택 칩으로 선택 창을 연다', async () => {
+test('입력창의 AI 설정에서 반장 선택 창을 연다', async () => {
   const user = openChat(async () => Response.json({}))
-  await user.click(screen.getByRole('button', { name: /총괄 AI/ }))
-  expect(await screen.findByRole('dialog', { name: '총괄 AI 선택' })).toBeVisible()
+  await user.click(screen.getByRole('button', { name: /^AI 설정/ }))
+  await user.click(screen.getByRole('button', { name: /반장 AI/ }))
+  expect(await screen.findByRole('dialog', { name: '반장 AI 선택' })).toBeVisible()
 })
 
 test('폴더를 바꾸면 순서표를 비우고 취소하면 기존 선택을 유지한다', async () => {
@@ -782,6 +798,7 @@ test('폴더를 바꾸면 순서표를 비우고 취소하면 기존 선택을 �
   expect(currentChat()).toMatchObject({ repo: '/old', path: '/test.yaml' })
   choose.mockRestore()
   await user.click(chatArea().getByTitle('/old'))
+  await confirmProject(user)
   await chatArea().findByTitle('/work/sample')
   expect(currentChat().path).toBe('')
 })
@@ -810,7 +827,7 @@ test('응답을 기다릴 때 Enter를 눌러도 다음 초안이 남는다', as
   const send = screen.getByRole('button', { name: '전송' })
   await waitFor(() => expect(send).toBeEnabled())
   await user.click(send)
-  await screen.findByText('총괄이 생각하는 중…')
+  await screen.findByText('반장 생각 중…')
   await user.type(input, '다음 요청{Enter}')
   expect(send).toBeDisabled()
   expect(sent).toHaveBeenCalledTimes(1)
@@ -819,7 +836,7 @@ test('응답을 기다릴 때 Enter를 눌러도 다음 초안이 남는다', as
   expect(input).toHaveValue('다음 요청')
 })
 
-test('총괄 구독 로그인이 필요하면 초안만 작성할 수 있다', async () => {
+test('반장 구독 로그인이 필요하면 초안만 작성할 수 있다', async () => {
   updateConversation(currentChat().id, { repo: '/work/sample' })
   const sent = vi.fn()
   const user = setup(
@@ -830,7 +847,7 @@ test('총괄 구독 로그인이 필요하면 초안만 작성할 수 있다', a
     'not_logged_in',
     true,
   )
-  await screen.findByText('구독으로 로그인한 총괄 AI를 선택하세요.')
+  await screen.findByText('구독으로 로그인한 반장 AI를 선택하세요.')
   const input = screen.getByLabelText('메시지')
   await user.type(input, '초안{Enter}')
   expect(input).toHaveValue('초안')
@@ -846,7 +863,7 @@ test('응답이 늦어도 원래 대화에 기록하고 최신순으로 표시�
   await user.type(screen.getByLabelText('메시지'), '기존 질문')
   await waitFor(() => expect(screen.getByRole('button', { name: '전송' })).toBeEnabled())
   await user.click(screen.getByRole('button', { name: '전송' }))
-  await screen.findByText('총괄이 생각하는 중…')
+  await screen.findByText('반장 생각 중…')
   await user.click(screen.getByRole('button', { name: '새 대화' }))
   const list = within(screen.getByRole('region', { name: '대화 목록' }))
   const first = () => list.getAllByRole('button', { name: /^열기 대화/ })[0]
@@ -864,8 +881,8 @@ test('실행 접수 중 대화를 바꾸면 원래 카드에만 실행 ID를 기
   const pending = new Promise<Response>((resolve) => { finish = resolve })
   const user = openChat(() => pending)
   const card = within(screen.getByRole('article', { name: 'two' }))
-  await waitFor(() => expect(card.getByText('실행')).toBeEnabled())
-  await user.click(card.getByText('실행'))
+  await waitFor(() => expect(card.getByText('시작')).toBeEnabled())
+  await user.click(card.getByText('시작'))
   await card.findByText('시작 중…')
   await user.click(screen.getByRole('button', { name: '새 대화' }))
   finish(Response.json({ id: 'abc', state: 'created' }))
@@ -998,8 +1015,9 @@ test('작업 제목을 카드에 표시하고 자동 맡기기와 대화 복원�
     return Response.json({ runs: [{ id: task.id, run_id: run.id }] })
   }
   const user = openChat(reply)
+  await user.click(screen.getByRole('button', { name: '바로 시작' }))
   await user.type(screen.getByLabelText('메시지'), '요청{Enter}')
-  await screen.findByText('실행됨')
+  await screen.findByText('시작됨')
   expect(screen.getByRole('heading', { name: task.title })).toBeVisible()
   expect(plans).toHaveBeenCalledWith({
     repo: '/work/sample',
@@ -1025,7 +1043,8 @@ test('자동 맡기기 실패 후 다시 맡기고 복원해도 중복 실행하
     return Response.json({ runs: [{ id: 'fix', run_id: run.id }] })
   }
   const user = openChat(reply)
-  expect(screen.getByRole('button', { name: '자동 맡기기' })).toHaveAttribute('aria-pressed', 'true')
+  await user.click(screen.getByRole('button', { name: '바로 시작' }))
+  expect(screen.getByRole('button', { name: '바로 시작' })).toHaveAttribute('aria-pressed', 'true')
   await user.type(screen.getByLabelText('메시지'), '요청{Enter}')
   expect(await screen.findByRole('alert')).toHaveTextContent('접수 실패')
   expect(plans).toHaveBeenCalledWith({
@@ -1033,7 +1052,7 @@ test('자동 맡기기 실패 후 다시 맡기고 복원해도 중복 실행하
     tasks: [{ id: 'fix', task: '수정', agent: { kind: 'claude', model: 'sonnet' } }],
   })
   await user.click(screen.getByText('다시 맡기기'))
-  expect(await screen.findByText('실행됨')).toBeDisabled()
+  expect(await screen.findByText('시작됨')).toBeDisabled()
   cleanup()
   await useChat.persist.rehydrate()
   openChat(reply)
@@ -1080,6 +1099,7 @@ test('모든 승인 대기를 한 번 보고하고 초안을 유지하며 요약
     })
   }
   const user = setup(respond, 'subscription', true)
+  await user.click(screen.getByRole('button', { name: '바로 시작' }))
   const input = screen.getByLabelText('메시지')
   await user.type(input, '시작{Enter}')
   await within(await screen.findByRole('article', { name: 'one' })).findByText('승인 대기')
@@ -1120,14 +1140,17 @@ test('모든 승인 대기를 한 번 보고하고 초안을 유지하며 요약
   expect(calls).toHaveBeenCalledTimes(3)
 })
 
-test('기본 작업자와 자동 맡기기 선택을 대화마다 복원한다', async () => {
+test('기본 일꾼과 자동 맡기기 선택을 대화마다 복원한다', async () => {
   const user = openChat(async () => Response.json({ reply: '확인', tasks: [] }))
-  await user.click(screen.getByRole('button', { name: /작업자 \// }))
+  await user.click(screen.getByRole('button', { name: /^AI 설정/ }))
+  await user.click(screen.getByRole('button', { name: /일꾼 AI/ }))
   await user.click(screen.getByRole('radio', { name: 'Codex' }))
   const apply = screen.getByRole('button', { name: '적용' })
   await waitFor(() => expect(apply).toBeEnabled())
   await user.click(apply)
-  await user.click(screen.getByRole('button', { name: '자동 맡기기' }))
+  await user.click(within(screen.getByRole('dialog', { name: 'AI 설정' })).getByText('닫기'))
+  await user.click(screen.getByRole('button', { name: '바로 시작' }))
+  await user.click(screen.getByRole('button', { name: '물어보고 시작' }))
   await user.type(screen.getByLabelText('메시지'), '첫 대화{Enter}')
   await screen.findByText('확인')
   const first = currentChat().id
@@ -1216,10 +1239,10 @@ test('압축 요약과 사용량을 복원하고 초기화 이후에는 새 메�
   expect(sent).toHaveBeenLastCalledWith('/api/chat', [{ role: 'user', text: '시작' }])
 })
 
-test('총괄 응답 대기 중에는 압축과 초기화를 막는다', async () => {
+test('반장 응답 대기 중에는 압축과 초기화를 막는다', async () => {
   const user = openChat(() => new Promise(() => {}))
   await sendChatMessage(user, '질문')
-  await screen.findByText('총괄이 생각하는 중…')
+  await screen.findByText('반장 생각 중…')
   await user.click(screen.getByRole('button', { name: '컨텍스트' }))
   expect(screen.getByText('압축하기')).toBeDisabled()
   expect(screen.getByText('초기화')).toBeDisabled()
@@ -1318,7 +1341,7 @@ test('순서가 있는 카드는 모두 실행과 재시도에 선행 관계를 
   await screen.findByText('먼저 끝나야 하는 작업: one')
   const first = within(screen.getByRole('article', { name: 'one' }))
   const second = within(screen.getByRole('article', { name: 'two' }))
-  for (const card of [first, second]) expect(card.queryByText('실행')).toBeNull()
+  for (const card of [first, second]) expect(card.queryByText('시작')).toBeNull()
   await user.click(screen.getByText(allLabel))
   await user.click(await screen.findByText('다시 맡기기'))
   await second.findByText('선행 작업 대기')
@@ -1408,13 +1431,16 @@ test('제안은 저장 전까지 실행하지 않고 저장 오류와 생략 상
 })
 
 test('이전 폴더의 조회가 늦게 끝나도 새 폴더의 설정을 유지한다', async () => {
-  updateConversation(currentChat().id, { repo: '/old' })
+  updateConversation(currentChat().id, { repo: unsetTests.repo })
+  const targetId = currentChat().id
+  newConversation('/old')
   let resolve!: (response: Response) => void
   const pending = new Promise<Response>((done) => { resolve = done })
   const user = openChat(async () => Response.json({}), async (url) =>
     url.searchParams.get('repo') === '/old' ? pending : Response.json(unsetTests),
   )
   await user.click(chatArea().getByTitle('/old'))
+  await waitFor(() => expect(currentChat()).toMatchObject({ id: targetId, repo: unsetTests.repo }))
   await screen.findByText('테스트 명령 정하기')
   resolve(Response.json({ ...unsetTests, repo: '/old', configured: true, command: 'old test' }))
   await user.click(screen.getByText('테스트 명령 정하기'))
@@ -1437,13 +1463,13 @@ test.each([true, false])('미설정 거절 후 직접 다시 맡긴다 (자동 %
     ...unsetTests, configured: true, command: 'npm test', setup: 'npm ci',
   }))
   await user.type(screen.getByLabelText('메시지'), '요청{Enter}')
-  if (!auto) await user.click(within(await screen.findByRole('article')).getByText('실행'))
+  if (!auto) await user.click(within(await screen.findByRole('article')).getByText('시작'))
   await user.click(await screen.findByText('테스트 설정 열기'))
   await user.click(screen.getByText('저장'))
   await screen.findByText('테스트: npm test')
   expect(sent).toHaveBeenCalledTimes(1)
   await user.click(screen.getByText('다시 맡기기'))
-  expect(await screen.findByText('실행됨')).toBeDisabled()
+  expect(await screen.findByText('시작됨')).toBeDisabled()
   expect(sent.mock.calls).toEqual(Array(2).fill([auto ? '/api/plans' : '/api/runs']))
 })
 
@@ -1463,8 +1489,9 @@ test('프로젝트 추가를 취소하거나 중복 선택해도 빈 대화와 �
   expect(useChat.getState().projects).toEqual(['/other/sample'])
   await user.click(add)
   const dialog = within(await screen.findByRole('dialog', { name: '프로젝트 추가' }))
-  await user.selectOptions(dialog.getByLabelText('총괄 AI'), 'codex')
-  await user.selectOptions(dialog.getByLabelText('작업자 AI'), 'opus')
+  await user.click(dialog.getByText('자세히'))
+  await user.selectOptions(dialog.getByLabelText('반장 AI'), 'codex')
+  await user.selectOptions(dialog.getByLabelText('일꾼 AI'), 'opus')
   await user.click(dialog.getByRole('button', { name: '추가' }))
   await waitFor(() => expect(currentChat()).toMatchObject({ ...preferences, repo: '/work/sample', path: '' }))
   const empty = currentChat().id
@@ -1768,7 +1795,10 @@ test('파일 탭을 열어야 목록을 읽고 폴더와 검색을 거쳐 본 �
   await user.click(panel.getByText('화면.ts'))
   expect(await screen.findByText('파일 본문')).toBeVisible()
   expect(screen.getByText('src/화면.ts')).toBeVisible()
-  await user.click(screen.getByRole('button', { name: '대화로 돌아가기' }))
+  expect(screen.queryByRole('button', { name: '대화로 돌아가기' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: '파일 닫기' }))
+  expect(screen.getByLabelText('메시지')).toHaveFocus()
+  expect(screen.queryByText('파일 본문')).toBeNull()
   expect(screen.getByLabelText('메시지')).toHaveValue('작성 중')
   expect(requests).not.toHaveBeenCalledWith('/api/workspace/changes')
 })
@@ -1805,6 +1835,9 @@ test('변경 목록 오류를 다시 시도하고 요약에서 변경 구간을 
   expect(await panel.findByText('파일 1개, +40 -5')).toBeVisible()
   await user.click(panel.getByText('one'))
   expect(await screen.findByText('수정한 줄')).toBeVisible()
+  expect(screen.getByLabelText('메시지')).not.toBeVisible()
+  expect(screen.getByRole('button', { name: '대화로 돌아가기' })).toBeVisible()
+  expect(screen.queryByLabelText('파일 닫기')).toBeNull()
 })
 
 test('실행의 작업 폴더를 기본으로 보고 정리되면 원본으로 돌아간다', async () => {
@@ -1850,7 +1883,8 @@ test('새 프로젝트 설정은 취소하거나 Esc로 닫으면 저장하지 �
   for (const escape of [false, true]) {
     const dialog = await addProject(user)
     await dialog.findByText(/저장소에서 찾은 제안/)
-    await user.selectOptions(dialog.getByLabelText('총괄 AI'), 'haiku')
+    await user.click(dialog.getByText('자세히'))
+    await user.selectOptions(dialog.getByLabelText('반장 AI'), 'haiku')
     if (escape) fireEvent(screen.getByRole('dialog'), new Event('cancel', { cancelable: true }))
     else await user.click(dialog.getByText('취소'))
     expect(screen.getByRole('button', { name: '프로젝트 추가' })).toHaveFocus()
@@ -1872,9 +1906,10 @@ test('설정 저장 실패 시 입력을 보존하고 성공한 프로젝트의 
   const dialog = await addProject(user)
   const command = await dialog.findByLabelText('테스트 명령 (선택)')
   expect(command).toHaveValue('npm test')
-  expect(dialog.getByLabelText('총괄 AI')).toHaveValue('sonnet')
-  await user.selectOptions(dialog.getByLabelText('총괄 AI'), 'opus')
-  await user.selectOptions(dialog.getByLabelText('작업자 AI'), 'codex')
+  await user.click(dialog.getByText('자세히'))
+  expect(dialog.getByLabelText('반장 AI')).toHaveValue('sonnet')
+  await user.selectOptions(dialog.getByLabelText('반장 AI'), 'opus')
+  await user.selectOptions(dialog.getByLabelText('일꾼 AI'), 'codex')
   await user.clear(command)
   expect(dialog.getByText('추가')).toBeDisabled()
   expect(dialog.getByRole('alert')).toHaveTextContent('테스트 명령')
@@ -1988,7 +2023,7 @@ test('로그인 확인 중에도 프로젝트 추가 후 Enter를 누르면 폴�
   await waitFor(() => expect(dialog.getByText('추가')).toBeEnabled())
   await user.click(dialog.getByText('추가'))
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  expect(screen.getByText('총괄의 로그인을 확인하고 있습니다.')).toBeVisible()
+  expect(screen.getByText('반장 로그인을 확인하고 있습니다.')).toBeVisible()
   expect(screen.getByLabelText('메시지')).toHaveFocus()
   await user.keyboard('{Enter}')
   expect(choose).toHaveBeenCalledTimes(1)
@@ -2011,4 +2046,654 @@ test('조회 중 기존 프로젝트로 바꾸면 이전 응답이 도착해도 
   finish(Response.json(unsetTests))
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   expect(useChat.getState().projects).toEqual(['/existing'])
+})
+
+async function openDocument(content: string, draft = '', execution = false, pending = false) {
+  updateConversation(currentChat().id, { repo: execution ? '/other' : run.repo })
+  const sent = vi.fn()
+  const read = vi.fn()
+  const user = setup(async path => {
+    if (path === '/api/chat') sent()
+    if (path.endsWith('/runs')) return Response.json(execution ? [run] : [])
+    if (path.endsWith('/abc')) return Response.json({
+      run, state: 'implementing', attempt: 1, events: [mergeEvents[0]],
+    })
+    const base = { branch: 'main', truncated: false }
+    if (path.endsWith('/files')) return Response.json({
+      ...base, files: ['one.MD', 'two.Markdown', 'code.ts'],
+    })
+    if (path.endsWith('/changes')) return Response.json({ ...base, changes: [
+      { path: 'one.MD', status: 'modified', additions: 1, deletions: 0, old_path: null },
+    ] })
+    if (path.endsWith('/file')) read()
+    return Response.json({ ...base, content, reason: null })
+  }, 'subscription', !execution, undefined, pending ? new Promise<Response>(() => {}) : undefined)
+  if (draft) fireEvent.change(screen.getByLabelText('메시지'), { target: { value: draft } })
+  const panel = await openPanel(user)
+  await user.click(panel.getByRole('tab', { name: '파일' }))
+  if (execution) await waitFor(() => expect(panel.getByLabelText('보는 곳')).toHaveValue(run.id))
+  await user.click(await panel.findByText('one.MD'))
+  await screen.findByText('이 문서 고쳐 줘', {}, { timeout: 3000 })
+  return { user, sent, read }
+}
+
+function selectParagraph() {
+  const paragraph = document.querySelector('.document p')!
+  const selection = window.getSelection()!
+  selection.setBaseAndExtent(paragraph.lastChild!, paragraph.lastChild!.textContent!.length,
+    paragraph.firstChild!, 0)
+  fireEvent(document, new Event('selectionchange'))
+}
+
+test('문서의 표와 체크 목록을 그리며 HTML과 링크 이동, 그림 요청을 차단합니다', async () => {
+  const { user } = await openDocument([
+    '# 설명', '| 이름 |\n| --- |\n| 자료 |', '- [x] 완료',
+    '[참고](https://example.org) ![구조](https://example.org/a.png)',
+    '<script>danger()</script>', '<img src="https://example.org/b.png">',
+  ].join('\n\n'))
+  expect(screen.getByRole('heading', { name: '설명' })).toHaveAttribute('data-line', '1')
+  expect(screen.getByRole('table')).toHaveTextContent('자료')
+  expect(screen.getByRole('checkbox')).toBeChecked()
+  expect(screen.getByText('참고')).toHaveAttribute('title', 'https://example.org')
+  expect(screen.getByText('그림: 구조')).toBeVisible()
+  expect(document.querySelector('.document :is(script, img, [href])')).toBeNull()
+  expect(screen.getByText('완성 모습')).toHaveAttribute('aria-pressed', 'true')
+  await user.click(screen.getByText('원문'))
+  expect(screen.getByText('원문')).toHaveAttribute('aria-pressed', 'true')
+  expect(await screen.findByText(/^# 설명/)).toBeVisible()
+  expect(screen.queryByText('고칠 부분을 드래그해 보세요.')).toBeNull()
+  await user.click(screen.getByText('완성 모습'))
+  expect(screen.getByRole('table')).toBeVisible()
+  const panel = await openPanel(user)
+  await user.click(await panel.findByText('code.ts'))
+  expect(await screen.findByText(/^# 설명/)).toBeVisible()
+  expect(screen.queryByText('완성 모습')).toBeNull()
+  const changes = await openPanel(user)
+  await user.click(changes.getByRole('tab', { name: '변경' }))
+  await user.click(await changes.findByText('one.MD'))
+  await waitFor(() => expect(screen.getByText(/^# 설명/).tagName).toBe('DIV'))
+  expect(screen.queryByText('완성 모습')).toBeNull()
+})
+
+test('거꾸로 고른 글의 시작 줄과 요청을 기존 초안에 붙이고 전송하지 않습니다', async () => {
+  const { user, sent } = await openDocument('# 제목\n\n첫 줄\n둘째 줄', '초안')
+  selectParagraph()
+  await user.click(screen.getByText('여기 고쳐 줘'))
+  const input = screen.getByLabelText('어떻게 고칠까요?')
+  expect(input).toHaveFocus()
+  expect(input).toHaveAttribute('maxlength', '2000')
+  expect(screen.getByText('대화에 넣기')).toBeDisabled()
+  await user.type(input, '줄여 주세요')
+  await user.click(screen.getByText('대화에 넣기'))
+  expect(screen.getByLabelText('메시지')).toHaveValue(
+    '초안\n\n`one.MD` 문서에서 아래 부분을 고쳐 주세요. (3번째 줄 근처)\n\n> 첫 줄\n> 둘째 줄\n\n요청: 줄여 주세요')
+  expect(screen.getByLabelText('메시지')).toHaveFocus()
+  expect(sent).not.toHaveBeenCalled()
+})
+
+test('전송이 막혀도 선택 해제 후 문서 전체 요청을 넣고 입력창으로 돌아갑니다', async () => {
+  const { user, sent } = await openDocument('본문', '', false, true)
+  selectParagraph()
+  expect(screen.getByText('여기 고쳐 줘')).toBeVisible()
+  window.getSelection()!.removeAllRanges()
+  fireEvent(document, new Event('selectionchange'))
+  await user.click(screen.getByText('이 문서 고쳐 줘'))
+  await user.type(screen.getByLabelText('어떻게 고칠까요?'), '교정')
+  await user.click(screen.getByText('대화에 넣기'))
+  expect(screen.getByLabelText('메시지')).toHaveValue('`one.MD` 문서를 고쳐 주세요.\n\n요청: 교정')
+  expect(screen.getByLabelText('메시지')).toHaveFocus()
+  expect(screen.getByRole('button', { name: '전송' })).toBeDisabled()
+  expect(sent).not.toHaveBeenCalled()
+})
+
+test('합친 초안이 8000자를 넘으면 두 입력을 유지합니다', async () => {
+  const draft = '가'.repeat(7990)
+  const { user } = await openDocument('', draft)
+  expect(screen.getByText('내용이 없는 문서입니다.')).toBeVisible()
+  await user.click(screen.getByText('이 문서 고쳐 줘'))
+  await user.type(screen.getByLabelText('어떻게 고칠까요?'), '작성')
+  await user.click(screen.getByText('대화에 넣기'))
+  expect(screen.getByText('대화 입력창에 쓰던 글이 길어 넣을 수 없습니다.')).toBeVisible()
+  expect(screen.getByLabelText('어떻게 고칠까요?')).toHaveValue('작성')
+  expect(screen.getByLabelText('메시지')).toHaveValue(draft)
+})
+
+test('선택문은 코드 포인트 2000개까지만 인용합니다', async () => {
+  const quote = '가'.repeat(1999) + '🌱'
+  const { user } = await openDocument(quote + '끝')
+  selectParagraph()
+  await user.click(screen.getByText('여기 고쳐 줘'))
+  await user.type(screen.getByLabelText('어떻게 고칠까요?'), '교정')
+  await user.click(screen.getByText('대화에 넣기'))
+  expect((screen.getByLabelText('메시지') as HTMLTextAreaElement).value).toContain('> ' + quote + '…\n\n')
+})
+
+test('작업 폴더 및 다른 프로젝트 원본에서는 요청을 막습니다', async () => {
+  const { user } = await openDocument('본문', '', true)
+  expect(screen.getByLabelText('메시지')).not.toBeVisible()
+  expect(screen.getByRole('button', { name: '대화로 돌아가기' })).toBeVisible()
+  expect(screen.queryByLabelText('파일 닫기')).toBeNull()
+  expect(screen.getByText('이 문서 고쳐 줘')).toBeDisabled()
+  expect(screen.getByText('작업 중인 문서입니다. 먼저 승인하거나 거절한 뒤 프로젝트 원본에서 요청해 주세요.')).toBeVisible()
+  const panel = await openPanel(user)
+  await user.selectOptions(panel.getByLabelText('보는 곳'), '프로젝트 원본')
+  await user.click(await panel.findByText('one.MD'))
+  expect(await screen.findByText('이 프로젝트의 대화를 연 뒤 요청해 주세요.')).toBeVisible()
+  expect(screen.getByText('이 문서 고쳐 줘')).toBeDisabled()
+})
+
+test('조합 중에는 닫지 않고 취소와 Esc는 버튼으로 돌아갑니다', async () => {
+  const { user } = await openDocument('본문')
+  const button = screen.getByText('이 문서 고쳐 줘')
+  for (const escape of [true, false]) {
+    await user.click(button)
+    const input = screen.getByLabelText('어떻게 고칠까요?')
+    await user.type(input, '수정')
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 })
+    expect(input).toHaveFocus()
+    if (escape) await user.keyboard('{Escape}')
+    else await user.click(screen.getByText('취소'))
+    expect(button).toHaveFocus()
+  }
+})
+
+test('새로고침은 요청을 유지하고 다른 문서는 완성 모습부터 다시 엽니다', async () => {
+  const { user, read } = await openDocument('# 제목')
+  await user.click(screen.getByText('원문'))
+  await user.click(await screen.findByText('이 문서 고쳐 줘'))
+  await user.type(screen.getByLabelText('어떻게 고칠까요?'), '수정')
+  const count = read.mock.calls.length
+  await user.click(within(screen.getByRole('main')).getByLabelText('새로고침'))
+  await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(count))
+  expect(screen.getByLabelText('어떻게 고칠까요?')).toHaveValue('수정')
+  await user.click(await (await openPanel(user)).findByText('two.Markdown'))
+  expect(await screen.findByRole('heading', { name: '제목' })).toBeVisible()
+  expect(screen.queryByLabelText('어떻게 고칠까요?')).toBeNull()
+})
+
+test('20만 자를 넘는 문서는 원문만 표시합니다', async () => {
+  await openDocument('가'.repeat(200001))
+  expect(screen.getByText('문서가 길어 원문으로 표시합니다.')).toBeVisible()
+  expect(screen.queryByText('완성 모습')).toBeNull()
+  expect(document.querySelector('pre')?.textContent).toHaveLength(200001)
+})
+
+test('가운데 폭 840px에서 두 화면을 유지하고 부족할 때만 작업 패널을 닫습니다', async () => {
+  vi.stubGlobal('innerWidth', 1476)
+  try {
+    const { user } = await openDocument('본문')
+    const message = screen.getByLabelText('메시지')
+    const close = screen.getByLabelText('파일 닫기')
+    expect(message).toBeVisible()
+    expect(close).toBeVisible()
+    expect(screen.getByLabelText('작업 패널 닫기')).toBeVisible()
+    await user.click(screen.getByText('이 문서 고쳐 줘'))
+    await user.type(screen.getByLabelText('어떻게 고칠까요?'), '수정')
+    await user.click(screen.getByText('대화에 넣기'))
+    expect(message).toHaveFocus()
+    expect(message).toHaveValue('`one.MD` 문서를 고쳐 주세요.\n\n요청: 수정')
+    expect(screen.queryByLabelText('어떻게 고칠까요?')).toBeNull()
+    expect(close).toBeVisible()
+    vi.stubGlobal('innerWidth', 1475)
+    fireEvent(window, new Event('resize'))
+    expect(close).not.toBeVisible()
+    await user.click(screen.getByLabelText('접기 프로젝트 목록'))
+    expect(close).toBeVisible()
+    await user.click(screen.getByLabelText('펼치기 프로젝트 목록'))
+    expect(close).not.toBeVisible()
+    const panel = await openPanel(user)
+    await user.click(panel.getByText('code.ts'))
+    expect(screen.getByLabelText('작업 패널 열기')).toBeVisible()
+    expect(await screen.findByText('본문')).toBeVisible()
+    expect(message).toBeVisible()
+    await openPanel(user)
+    expect(message).not.toBeVisible()
+    await user.click(screen.getByLabelText('작업 패널 닫기'))
+    expect(message).toBeVisible()
+    await user.click(screen.getByLabelText('파일 닫기'))
+    expect(message).toHaveFocus()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+test('좁은 화면에서 대화와 파일 전환 후에도 초안과 원문 보기와 요청을 유지합니다', async () => {
+  const { user } = await openDocument('내용', '쓰던 글')
+  const main = within(screen.getByRole('main'))
+  const chat = main.getByRole('button', { name: '대화' })
+  const file = main.getByRole('button', { name: '파일' })
+  const message = screen.getByLabelText('메시지')
+  expect(file).toHaveAttribute('aria-pressed', 'true')
+  expect(message).not.toBeVisible()
+  await user.click(screen.getByText('원문'))
+  await user.click(await screen.findByText('이 문서 고쳐 줘'))
+  const input = screen.getByLabelText('어떻게 고칠까요?')
+  await user.type(input, '정리')
+  await user.click(chat)
+  expect(chat).toHaveAttribute('aria-pressed', 'true')
+  expect(message).toBeVisible()
+  expect(message).toHaveValue('쓰던 글')
+  expect(input).not.toBeVisible()
+  await user.click(file)
+  expect(input).toBeVisible()
+  expect(input).toHaveValue('정리')
+  expect(screen.getByText('원문')).toHaveAttribute('aria-pressed', 'true')
+  await user.click(screen.getByText('대화에 넣기'))
+  expect(message).toHaveFocus()
+  expect(chat).toHaveAttribute('aria-pressed', 'true')
+  await user.click(file)
+  expect(screen.queryByLabelText('어떻게 고칠까요?')).toBeNull()
+  expect(screen.getByLabelText('파일 닫기')).toBeVisible()
+})
+
+test('답변이 도착해도 작성 중인 문서 요청에 포커스를 유지합니다', async () => {
+  vi.stubGlobal('innerWidth', 1500)
+  try {
+    updateConversation(currentChat().id, { repo: '/work/sample' })
+    let finish!: (response: Response) => void
+    const pending = new Promise<Response>(resolve => { finish = resolve })
+    const user = setup(async path => {
+      if (path === '/api/chat') return pending
+      if (path.endsWith('/files')) return Response.json({ files: ['note.md'], branch: 'main' })
+      if (path.endsWith('/file')) return Response.json({ content: '본문', branch: 'main' })
+      return Response.json([])
+    }, 'subscription', true)
+    await user.type(screen.getByLabelText('메시지'), '질문')
+    await waitFor(() => expect(screen.getByLabelText('전송')).toBeEnabled())
+    await user.click(screen.getByLabelText('전송'))
+    await screen.findByText('반장 생각 중…')
+    const panel = await openPanel(user)
+    await user.click(panel.getByRole('tab', { name: '파일' }))
+    await user.click(await panel.findByText('note.md'))
+    await user.click(await screen.findByText('이 문서 고쳐 줘'))
+    const input = screen.getByLabelText('어떻게 고칠까요?')
+    await user.type(input, '작성')
+    finish(Response.json({ reply: '답변 도착', tasks: [] }))
+    await screen.findByText('답변 도착')
+    await waitFor(() => expect(screen.queryByText('반장 생각 중…')).toBeNull())
+    expect(input).toHaveFocus()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+test('대화 제목은 조합 중 키를 무시하고 취소하거나 한 번만 저장합니다', async () => {
+  const user = openChat(async () => Response.json({ reply: '응답', tasks: [] }))
+  const button = () => screen.getByLabelText('열기 대화 새 대화')
+  await user.dblClick(button())
+  const input = screen.getByLabelText('대화 이름') as HTMLInputElement
+  expect(input).toHaveFocus()
+  expect([input.selectionStart, input.selectionEnd]).toEqual([0, input.value.length])
+  fireEvent.change(input, { target: { value: '취소할 제목' } })
+  fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+  fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 })
+  expect(input).toHaveFocus()
+  await user.keyboard('{Escape}')
+  expect(button()).toHaveFocus()
+  await user.dblClick(button())
+  await user.keyboard('{Enter}')
+  expect(currentChat().customTitle).toBeUndefined()
+  await user.click(screen.getByLabelText('이름 바꾸기 대화 새 대화'))
+  const title = '가'.repeat(39) + '🌱'
+  fireEvent.change(screen.getByLabelText('대화 이름'), { target: { value: '  ' + title + '끝 ' } })
+  const changed = vi.fn()
+  const unsubscribe = useChat.subscribe(changed)
+  await user.keyboard('{Enter}')
+  unsubscribe()
+  expect(changed).toHaveBeenCalledTimes(1)
+  expect(screen.getByLabelText('열기 대화 ' + title)).toHaveFocus()
+  await user.type(screen.getByLabelText('메시지'), '첫 질문')
+  await waitFor(() => expect(screen.getByLabelText('전송')).toBeEnabled())
+  await user.click(screen.getByLabelText('전송'))
+  await screen.findByText('응답')
+  expect(currentChat().title).toBe(title)
+  cleanup()
+  await useChat.persist.rehydrate()
+  expect(currentChat().title).toBe(title)
+  newConversation()
+  expect(currentChat().title).toBe('새 대화')
+  expect(currentChat().customTitle).toBeUndefined()
+})
+
+test('포커스를 옮겨 이름을 저장해도 순서와 시각은 유지하고 비우면 첫 메시지를 씁니다', async () => {
+  updateConversation(currentChat().id, { messages: [{ role: 'user', text: '자동 제목', cards: [] }] })
+  newConversation()
+  const order = () => useChat.getState().conversations.map(item => [item.id, item.updatedAt])
+  const before = order()
+  const user = openChat(async () => Response.json({}))
+  await user.click(screen.getByLabelText('이름 바꾸기 대화 자동 제목'))
+  fireEvent.change(screen.getByLabelText('대화 이름'), { target: { value: '  직접 지정  ' } })
+  const search = screen.getByLabelText('프로젝트와 대화 검색')
+  await user.click(search)
+  expect(search).toHaveFocus()
+  expect(order()).toEqual(before)
+  await user.type(search, '직접')
+  expect(screen.getByLabelText('열기 대화 직접 지정')).toBeVisible()
+  await user.clear(search)
+  await user.click(screen.getByLabelText('이름 바꾸기 대화 직접 지정'))
+  await user.clear(screen.getByLabelText('대화 이름'))
+  await user.keyboard('{Enter}')
+  expect(screen.getByLabelText('열기 대화 자동 제목')).toHaveFocus()
+  expect(order()).toEqual(before)
+})
+
+test('이전 저장 형식의 지정 제목을 복원하고 잘못된 이름은 무시합니다', async () => {
+  const saved = { ...currentChat(), customTitle: '  첫 줄\n다음 줄  ',
+    messages: [{ role: 'user', text: '기본 제목', cards: [] }] }
+  useChat.persist.clearStorage()
+  localStorage.setItem('banjang-chat', JSON.stringify({ state: saved }))
+  await useChat.persist.rehydrate()
+  expect(currentChat().title).toBe('첫 줄 다음 줄')
+  const state = { conversations: [{ ...currentChat(), customTitle: 42 }] }
+  localStorage.setItem('banjang-chats', JSON.stringify({ state, version: 0 }))
+  await useChat.persist.rehydrate()
+  expect(currentChat().title).toBe('기본 제목')
+  expect(currentChat().customTitle).toBeUndefined()
+})
+
+test('부르는 이름은 조합이 끝난 뒤 저장하고 제품 이름과 구분합니다', async () => {
+  const user = openChat(async () => Response.json({}))
+  await user.click(screen.getByRole('button', { name: '설정' }))
+  await user.click(screen.getByRole('tab', { name: '화면' }))
+  const lead = screen.getByLabelText('반장 이름')
+  await user.click(lead)
+  fireEvent.change(lead, { target: { value: '  대장  ' } })
+  fireEvent.keyDown(lead, { key: 'Enter', isComposing: true })
+  expect(lead).toHaveFocus()
+  expect(useNames.getState()).toEqual(defaults)
+  await user.keyboard('{Enter}')
+  expect(readNames().lead).toBe('대장')
+  expect(screen.getByText('반장', { selector: 'strong' })).toBeVisible()
+  const worker = screen.getByLabelText('일꾼 이름')
+  await user.clear(worker)
+  await user.type(worker, '대장')
+  await user.tab()
+  expect(screen.getByRole('alert')).toHaveTextContent('두 이름을 다르게 정해 주세요.')
+  expect(readNames().worker).toBe('일꾼')
+  await user.clear(worker)
+  await user.type(worker, '😀123456789끝')
+  await user.tab()
+  expect(readNames()).toEqual({ lead: '대장', worker: '😀123456789' })
+  await user.click(screen.getByText('대화로 돌아가기'))
+  const chat = within(screen.getByRole('region', { name: '대장 대화' }))
+  expect(chat.getByText('😀123456789에게 맡기기 전에 확인해요')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: '설정' }))
+  await user.clear(screen.getByLabelText('일꾼 이름'))
+  await user.tab()
+  expect(readNames().worker).toBe('일꾼')
+  await user.click(screen.getByText('기본 이름으로 되돌리기'))
+  expect(readNames()).toEqual(defaults)
+  expect(useNames.getState()).toEqual(defaults)
+})
+
+test('손상된 이름은 무시하고 저장소 오류가 나도 현재 창의 선택은 유지합니다', () => {
+  localStorage.setItem('banjang-names', '{"lead":42,"worker":"작가"}')
+  expect(readNames()).toEqual(defaults)
+  const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw Error() })
+  const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw Error() })
+  try {
+    expect(readNames()).toEqual(defaults)
+    expect(saveNames({ lead: '  진행\n담당 ', worker: '작가' })).toBe(true)
+    expect(useNames.getState()).toEqual({ lead: '진행 담당', worker: '작가' })
+  } finally {
+    read.mockRestore()
+    write.mockRestore()
+  }
+})
+
+test('환영 화면과 아래 폴더 버튼은 추가 창을 공유하고 취소하면 누른 곳으로 돌아갑니다', async () => {
+  const send = vi.fn(async () => Response.json({}))
+  const user = openChat(send)
+  expect(screen.getByText('무엇을 도와드릴까요?')).toBeVisible()
+  await user.click(screen.getByText('그냥 대화하기'))
+  const input = screen.getByLabelText('메시지') as HTMLTextAreaElement
+  expect(input).toHaveFocus()
+  const pick = screen.getByText('프로젝트 폴더 고르기')
+  vi.spyOn(window.banjang, 'chooseFolder').mockResolvedValueOnce(null)
+  await user.click(pick)
+  await waitFor(() => expect(pick).toHaveFocus())
+  await user.click(pick)
+  const dialog = within(await screen.findByRole('dialog', { name: '프로젝트 추가' }))
+  await user.click(dialog.getByText('취소'))
+  expect(pick).toHaveFocus()
+  await user.click(screen.getByText('글 다듬기'))
+  expect(input).toHaveValue('이 글을 읽기 쉽게 다듬어 줘: ')
+  expect(input).toHaveFocus()
+  expect(input.selectionStart).toBe(input.value.length)
+  expect(screen.queryByText('아이디어 정리하기')).toBeNull()
+  await user.clear(input)
+  await user.click(screen.getByText('폴더 고르기 (선택)'))
+  await confirmProject(user)
+  expect(screen.queryByText('무엇을 도와드릴까요?')).toBeNull()
+  await user.click(await screen.findByText('기능 추가하기'))
+  expect(input).toHaveValue('이런 기능을 추가해 줘: ')
+  expect(input.selectionStart).toBe(input.value.length)
+  expect(screen.queryByText('오류 고치기')).toBeNull()
+  expect(send).not.toHaveBeenCalled()
+})
+
+test.each([true, undefined])('저장된 시작 설정이 %s이면 바로 시작을 복원합니다', async auto => {
+  const state = { ...useChat.getState(), conversations: [{ ...currentChat(), auto }] }
+  localStorage.setItem('banjang-chats', JSON.stringify({ state, version: 0 }))
+  await useChat.persist.rehydrate()
+  expect(currentChat().auto).toBe(true)
+  newConversation('/new')
+  expect(currentChat().auto).toBe(true)
+})
+
+test('첫 대화에서는 작업 하나도 확인을 기다리고 계획을 자동 전송하지 않습니다', async () => {
+  updateConversation(currentChat().id, { repo: '/work/sample' })
+  const sent = vi.fn(async (path: string) => path === '/api/chat'
+    ? Response.json({ reply: '제안', tasks: [{ id: 'one', task: '점검' }] })
+    : Response.json({ runs: [] }))
+  const user = openChat(sent)
+  expect(screen.getByText('물어보고 시작')).toHaveAttribute('aria-pressed', 'true')
+  await sendChatMessage(user, '점검해 줘')
+  expect(await screen.findByText('내용을 확인하고 시작해 주세요.')).toBeVisible()
+  expect(within(screen.getByRole('article')).getByText('시작')).toBeEnabled()
+  expect(sent.mock.calls.map(([path]) => path)).toEqual(['/api/chat'])
+})
+
+test('AI 설정 안에서 두 역할을 변경하고 닫을 때마다 포커스가 돌아옵니다', async () => {
+  const user = openChat(async () => Response.json({}))
+  const trigger = screen.getByRole('button', { name: /^AI 설정/ })
+  await user.click(trigger)
+  const modal = screen.getByRole('dialog', { name: 'AI 설정' })
+  for (const role of ['반장', '일꾼']) {
+    const button = within(modal).getByRole('button', { name: new RegExp(role + ' AI') })
+    await user.click(button)
+    await user.click(screen.getByRole('radio', { name: 'Codex' }))
+    const apply = screen.getByRole('button', { name: '적용' })
+    await waitFor(() => expect(apply).toBeEnabled())
+    await user.click(apply)
+    expect(button).toHaveFocus()
+    expect(button).toHaveTextContent('codex')
+  }
+  expect(currentChat()).toMatchObject({ lead: { kind: 'codex' }, worker: { kind: 'codex' } })
+  fireEvent(modal, new Event('cancel', { cancelable: true }))
+  expect(trigger).toHaveFocus()
+  await user.click(trigger)
+  fireEvent.click(screen.getByRole('dialog', { name: 'AI 설정' }))
+  expect(trigger).toHaveFocus()
+})
+
+test('접힌 프로젝트 설정에서도 제안된 준비 명령을 보여 주고 기본 AI와 함께 저장합니다', async () => {
+  const save = vi.fn()
+  const user = openChat(async () => Response.json({}), async (_, init) => {
+    if (init.method === 'GET') return Response.json(unsetTests)
+    save(JSON.parse(String(init.body)))
+    return Response.json({ ...unsetTests, ...unsetTests.suggestion, configured: true, suggestion: null })
+  })
+  const dialog = await addProject(user)
+  const command = await dialog.findByDisplayValue('npm test')
+  await waitFor(() => expect(command).toHaveFocus())
+  expect(dialog.getByText('자세히')).toHaveAttribute('aria-expanded', 'false')
+  expect(dialog.getByText('npm ci')).toBeVisible()
+  expect(dialog.getByLabelText('반장 AI')).not.toBeVisible()
+  await user.clear(command)
+  expect(dialog.getByText('자세히')).toHaveAttribute('aria-expanded', 'true')
+  expect(dialog.getByRole('alert')).toHaveTextContent('테스트 명령')
+  await user.type(command, 'npm test')
+  await user.click(dialog.getByText('자세히'))
+  expect(dialog.getByText('자세히')).toHaveAttribute('aria-expanded', 'false')
+  await user.click(dialog.getByText('추가'))
+  await waitFor(() => expect(currentChat().repo).toBe(unsetTests.repo))
+  expect(save).toHaveBeenCalledWith(expect.objectContaining(unsetTests.suggestion))
+  const agent = { kind: 'claude', model: 'sonnet' }
+  expect(currentChat()).toMatchObject({ lead: agent, worker: agent })
+})
+
+test('구독 로그인이 필요한 기본 AI가 있으면 자세히를 엽니다', async () => {
+  const user = openChat(async () => Response.json({}), undefined, Promise.resolve(Response.json({
+    billing_mode: 'subscription',
+    agents: [{ agent: 'claude', method: 'not_logged_in', detail: '' }],
+  })))
+  expect(await screen.findByRole('button', { name: /AI 설정.*구독 로그인 필요/ })).toBeVisible()
+  const dialog = await addProject(user)
+  await waitFor(() => expect(dialog.getByText('자세히')).toHaveAttribute('aria-expanded', 'true'))
+  expect(dialog.getByLabelText('일꾼 AI')).toBeVisible()
+})
+
+const revisionEvents = [
+  { seq: 4, type: 'state_changed', payload: { from: 'awaiting_approval', to: 'implementing', reason: '줄바꿈' } },
+  { seq: 5, type: 'state_changed', payload: {
+    from: 'testing', to: 'awaiting_approval', revision_failed: true, reason: '테스트 실행 실패',
+  } },
+]
+
+test('상세 의견 입력과 조합, 실패 복구, 새 변경을 읽기 전 승인 제한', async () => {
+  const requests = vi.fn()
+  let finish!: () => void
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  const user = setup(async (path, init) => {
+    if (path.endsWith('/runs')) return Response.json([run])
+    if (path.endsWith('/revise')) {
+      requests(JSON.parse(String(init.body)))
+      if (requests.mock.calls.length === 1)
+        return Response.json({ error: { message: '로그인 필요' } }, { status: 409 })
+      return Response.json({ id: run.id, state: 'implementing' })
+    }
+    const revised = requests.mock.calls.length > 1
+    if (path.endsWith('/diff')) {
+      if (revised) await pending
+      return Response.json({ diff: revised ? '새 변경' : '옛 변경' })
+    }
+    return Response.json({ run, state: 'awaiting_approval', attempt: revised ? 2 : 1,
+      events: revised ? revisionEvents : [] })
+  })
+  await user.click(await screen.findByRole('tab', { name: '변경' }))
+  await screen.findByText('옛 변경')
+  const trigger = screen.getByRole('button', { name: '고칠 점 말하기' })
+  const approve = () => screen.getByRole('button', { name: '승인하고 병합하기' })
+  await user.click(trigger)
+  expect(approve()).toBeDisabled()
+  expect(screen.getByText('다시 맡기기')).toBeDisabled()
+  await user.keyboard('{Escape}')
+  expect(trigger).toHaveFocus()
+  await user.click(trigger)
+  const input = screen.getByLabelText('어떤 점을 고칠까요?')
+  expect(input).toHaveAttribute('maxlength', '4000')
+  await user.type(input, '줄바꿈{Enter}유지')
+  fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true, isComposing: true })
+  expect(requests).not.toHaveBeenCalled()
+  fireEvent.keyDown(input, { key: 'Enter', metaKey: true })
+  expect(await screen.findByRole('alert')).toHaveTextContent('로그인 필요')
+  expect(input).toHaveValue('줄바꿈\n유지')
+  await user.click(screen.getByText('다시 맡기기'))
+  await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('테스트 실행 실패'))
+  expect(requests).toHaveBeenLastCalledWith({ feedback: '줄바꿈\n유지' })
+  expect(approve()).toBeDisabled()
+  expect(screen.queryByText('옛 변경')).toBeNull()
+  finish()
+  await screen.findByText('새 변경')
+  expect(approve()).toBeEnabled()
+  await user.click(screen.getByRole('tab', { name: '기록' }))
+  expect(screen.getByText('사용자 의견')).toBeVisible()
+})
+
+test('대화에서 고치는 동안 옛 결과를 보고하지 않고 다시 연 후에도 한 번만 보고한다', async () => {
+  const reports = vi.fn()
+  const agent = currentChat().worker
+  updateConversation(currentChat().id, {
+    repo: '/work/sample',
+    messages: [
+      { role: 'user', text: '시작', cards: [] },
+      { role: 'assistant', text: '작업', dispatch: 'started', reported: true,
+        cards: [{ id: 'one', task: '첫째', runId: run.id, agent },
+          { id: 'two', task: '둘째', runId: 'other', agent }] },
+      { role: 'user', kind: 'report', source: 1, text: '이전 보고', cards: [] },
+      { role: 'assistant', text: '이전 요약', cards: [] },
+    ],
+  })
+  let revised = false
+  let finish!: () => void
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  const reply = async (path: string, init: RequestInit) => {
+    if (path.endsWith('/runs')) return Response.json([run, { ...run, id: 'other' }])
+    if (path.endsWith('/chat')) {
+      reports(JSON.parse(String(init.body)).messages.at(-1).text)
+      return Response.json({ reply: '새 요약', tasks: [] })
+    }
+    if (path.endsWith('/revise')) {
+      expect(JSON.parse(String(init.body))).toEqual({ feedback: '줄바꿈' })
+      revised = true
+      return Response.json({ id: run.id, state: 'implementing' })
+    }
+    const id = path.split('/').at(-1)
+    const updated = revised && id === run.id
+    if (updated) await pending
+    return Response.json({ run: { ...run, id }, state: 'awaiting_approval',
+      attempt: updated ? 2 : 1, events: updated ? revisionEvents : [] })
+  }
+  const user = setup(reply, 'subscription', true)
+  await waitFor(() => expect(screen.getAllByText('고칠 점 말하기')).toHaveLength(2))
+  await user.click(screen.getAllByText('고칠 점 말하기')[0])
+  await user.type(screen.getByLabelText('어떤 점을 고칠까요?'), '줄바꿈')
+  await user.click(screen.getByText('다시 맡기기'))
+  await screen.findByText('작업 중…')
+  expect(reports).not.toHaveBeenCalled()
+  cleanup()
+  await useChat.persist.rehydrate()
+  setup(reply, 'subscription', true)
+  finish()
+  await screen.findByText('새 요약')
+  expect(reports).toHaveBeenCalledWith(expect.stringContaining('테스트 실행 실패'))
+  expect(reports.mock.calls[0][0]).not.toContain('other')
+  expect(screen.getByText('의견대로 고치지 못했습니다. 지금까지 바뀐 내용은 남아 있습니다.')).toBeVisible()
+  cleanup()
+  await useChat.persist.rehydrate()
+  setup(reply, 'subscription', true)
+  await screen.findByText('의견대로 고치지 못했습니다. 지금까지 바뀐 내용은 남아 있습니다.')
+  expect(reports).toHaveBeenCalledTimes(1)
+})
+
+test('같은 묶음에서 동시에 끝난 의견은 작업마다 한 번씩 보고한다', async () => {
+  const agent = currentChat().worker
+  const cards = ['one', 'two'].map(id => ({ id, runId: id, task: id, agent }))
+  updateConversation(currentChat().id, {
+    repo: '/work/sample',
+    messages: [
+      { role: 'user', text: '시작', cards: [] },
+      { role: 'assistant', text: '계획', cards, dispatch: 'started', reported: true },
+      { role: 'user', text: '첫 보고', cards: [], kind: 'report', source: 1 },
+      { role: 'assistant', text: '첫 요약', cards: [] },
+    ],
+  })
+  const reports: string[] = []
+  setup(async (path, init) => {
+    if (path.endsWith('/runs')) return Response.json(cards.map(({ id }) => ({ ...run, id })))
+    if (path.endsWith('/chat')) {
+      reports.push(JSON.parse(String(init.body)).messages.at(-1).text)
+      return Response.json({ reply: '의견 요약 ' + reports.length, tasks: [] })
+    }
+    const id = path.split('/').at(-1)
+    return Response.json({ run: { ...run, id }, state: 'awaiting_approval', attempt: 2,
+      events: revisionEvents })
+  }, 'subscription', true)
+  await screen.findByText('의견 요약 2')
+  expect(reports).toHaveLength(2)
+  for (const card of cards)
+    expect(reports.filter(text => text.includes('(' + card.id + ')'))).toHaveLength(1)
+  expect(screen.getAllByRole('button', { name: '고칠 점 말하기' })).toHaveLength(2)
 })

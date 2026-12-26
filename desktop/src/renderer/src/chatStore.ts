@@ -3,12 +3,13 @@ import { createJSONStorage, persist } from 'zustand/middleware'
 import { type ProposedTask, chatIdPattern, validChatPath } from '../../shared'
 import type { AgentChoice, ChatMessage, ChatFile, ContextUsage } from './api'
 
-export type Card = ProposedTask & { agent: AgentChoice; runId?: string; dispatchError?: string }
+export type Card = ProposedTask & { agent: AgentChoice; runId?: string; reportedSeq?: number; dispatchError?: string }
 export type Turn = ChatMessage & {
   cards: Card[]
   files?: ChatFile[]
   kind?: 'report'
   source?: number
+  reportRun?: string
   dispatch?: 'starting' | 'started' | 'failed'
   dispatchError?: string
   reported?: boolean
@@ -26,7 +27,7 @@ type Content = {
   messages: Turn[]
 }
 export const defaultAgent: AgentChoice = { kind: 'claude', model: 'sonnet' }
-export type Conversation = Content & { id: string; title: string; createdAt: string; updatedAt: string }
+export type Conversation = Content & { id: string; title: string; customTitle?: string; createdAt: string; updatedAt: string }
 export type ProjectAgents = Pick<Content, 'lead' | 'worker'>
 type History = {
   projectAgents: Record<string, ProjectAgents>
@@ -35,13 +36,23 @@ type History = {
   activeId: string
 }
 
+function normalizeTitle(value: unknown) {
+  if (typeof value !== 'string') return undefined
+  return Array.from(value.trim().replace(/[\r\n]+/g, ' ')).slice(0, 40).join('').trimEnd() || undefined
+}
+
 function titleOf(messages: Turn[]) {
   const line = messages[0]?.text.split(/\r|\n/, 1)[0]
   return line?.trim() ? Array.from(line).slice(0, 40).join('') : '새 대화'
 }
 
+function conversationTitle(messages: Turn[], value: unknown) {
+  const customTitle = normalizeTitle(value)
+  return { customTitle, title: customTitle ?? titleOf(messages) }
+}
+
 function createConversation({
-  worker = defaultAgent, auto = true, repo = '', path = '', lead = defaultAgent, messages = [],
+  worker = defaultAgent, auto = false, repo = '', path = '', lead = defaultAgent, messages = [],
 }: Partial<Content> = {}): Conversation {
   const now = new Date().toISOString()
   return {
@@ -163,7 +174,7 @@ function restoreHistory(value: unknown) {
           )) continue
       seen.add(item.id)
       valid.push({
-        ...content, id: item.id, title: titleOf(content.messages),
+        ...content, id: item.id, ...conversationTitle(content.messages, item.customTitle),
         createdAt: item.createdAt, updatedAt: item.updatedAt,
       })
     }
@@ -187,9 +198,11 @@ const storage = createJSONStorage<History>(() => ({
         JSON.parse(raw)
         return raw
       }
-      const legacy = restore(JSON.parse(localStorage.getItem(legacyKey) ?? 'null')?.state)
+      const saved = JSON.parse(localStorage.getItem(legacyKey) ?? 'null')?.state
+      const legacy = restore(saved)
       if (!legacy) return null
-      const migrated = JSON.stringify({ state: history([createConversation(legacy)]), version: 0 })
+      const item = { ...createConversation(legacy), ...conversationTitle(legacy.messages, saved.customTitle) }
+      const migrated = JSON.stringify({ state: history([item]), version: 0 })
       try {
         localStorage.setItem(name, migrated)
         localStorage.removeItem(legacyKey)
@@ -226,12 +239,17 @@ export function activeConversation(state: History) {
   return state.conversations.find((item) => item.id === state.activeId)!
 }
 
-export function newConversation(repo = activeConversation(useChat.getState()).repo, defaults?: ProjectAgents) {
+export function newConversation(repo = activeConversation(useChat.getState()).repo, defaults?: ProjectAgents, attach = false) {
   const state = useChat.getState()
   const current = activeConversation(state)
-  const empty = state.conversations.find((item) => item.repo === repo && !item.messages.length)
+  const empty = state.conversations.find((item) => item.repo === repo && !item.messages.length && !item.customTitle)
   if (empty) {
     useChat.setState({ activeId: empty.id })
+    return
+  }
+  if (attach && !current.repo && !current.messages.length && !current.customTitle) {
+    updateConversation(current.id, { ...(defaults ?? state.projectAgents[repo]), repo, path: '' })
+    if (defaults) useChat.setState({ projectAgents: { ...state.projectAgents, [repo]: defaults } })
     return
   }
   const next = createConversation({
@@ -251,6 +269,14 @@ export function removeProject(repo: string) {
   useChat.setState({ projects: state.projects.filter((path) => path !== repo), projectAgents })
 }
 
+export function renameConversation(id: string, value: string) {
+  useChat.setState(({ conversations }) => ({
+    conversations: conversations.map(item => item.id === id
+      ? { ...item, ...conversationTitle(item.messages, value) }
+      : item),
+  }))
+}
+
 export function deleteConversation(id: string) {
   useChat.setState(({ conversations, activeId, projects }) =>
     history(conversations.filter((item) => item.id !== id), activeId, projects),
@@ -266,7 +292,7 @@ export function updateConversation(
   const current = conversations.find((item) => item.id === id)
   if (!current) return
   const patch = typeof change === 'function' ? change(current) : change
-  const next = { ...current, ...patch, title: titleOf(patch.messages ?? current.messages) }
+  const next = { ...current, ...patch, title: current.customTitle ?? titleOf(patch.messages ?? current.messages) }
   if (touch) {
     next.updatedAt = new Date().toISOString()
     useChat.setState(history([next, ...conversations.filter((item) => item !== current)], activeId, projects))
