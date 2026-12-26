@@ -246,7 +246,36 @@ class Login(Message):
     message: str
 
 
+class WorkspaceFiles(Message):
+    branch: str
+    files: list[str]
+    truncated: bool
+
+
+class FileChange(Message):
+    path: str
+    old_path: str | None
+    status: Literal["added", "modified", "deleted", "renamed", "conflicted"]
+    additions: int | None
+    deletions: int | None
+
+
+class WorkspaceChanges(Message):
+    branch: str
+    changes: list[FileChange]
+    truncated: bool
+
+
+class WorkspaceText(Message):
+    branch: str
+    content: str | None
+    reason: Literal["too_large", "binary", "invalid_utf8"] | None
+
+
 SCHEMAS = (
+    WorkspaceFiles,
+    WorkspaceChanges,
+    WorkspaceText,
     Login,
     ProjectTestsRequest,
     ProjectTests,

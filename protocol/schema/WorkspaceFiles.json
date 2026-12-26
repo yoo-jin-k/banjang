@@ -1,0 +1,27 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "branch": {
+      "title": "Branch",
+      "type": "string"
+    },
+    "files": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Files",
+      "type": "array"
+    },
+    "truncated": {
+      "title": "Truncated",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "branch",
+    "files",
+    "truncated"
+  ],
+  "title": "WorkspaceFiles",
+  "type": "object"
+}

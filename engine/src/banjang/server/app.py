@@ -20,7 +20,7 @@ from ..store import EventStore
 from ..usage import UsageCache
 from ..wiring import WAIT_FOR_MERGE, WorkflowRun, dependency_states
 from ..workflow import Tests, Workflow, load_workflow, normalize_branch
-from . import auth
+from . import auth, workspace
 from .login import Logins
 from .models import (
     ChatReply,
@@ -272,6 +272,8 @@ def create_app(
         if not root or Path(root).resolve() != repo:
             raise HTTPException(422, "작업을 맡기려면 Git 저장소 폴더를 골라 주세요.")
         return repo
+
+    workspace.register(app, path, project_repo)
 
     @app.get("/api/project-tests")
     def get_project_tests(repo: str) -> ProjectTests:

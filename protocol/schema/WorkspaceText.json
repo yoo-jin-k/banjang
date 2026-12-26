@@ -1,0 +1,43 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "branch": {
+      "title": "Branch",
+      "type": "string"
+    },
+    "content": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Content"
+    },
+    "reason": {
+      "anyOf": [
+        {
+          "enum": [
+            "too_large",
+            "binary",
+            "invalid_utf8"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Reason"
+    }
+  },
+  "required": [
+    "branch",
+    "content",
+    "reason"
+  ],
+  "title": "WorkspaceText",
+  "type": "object"
+}
