@@ -152,6 +152,7 @@ class Run(Message):
     status: str
     created_at: datetime
     finished_at: datetime | None
+    stopped: bool = False
 
 
 class RunList(RootModel[list[Run]]):

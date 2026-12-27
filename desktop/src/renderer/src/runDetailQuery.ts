@@ -10,8 +10,9 @@ export function runDetailQuery(api: Api, id: string, enabled = true) {
   return queryOptions<Detail>({
     queryKey: ['detail', id],
     refetchInterval: query => {
-      const state = query.state.data?.state
-      return state && ['implementing', 'testing', 'reviewing'].includes(state) ? 1500 : false
+      const detail = query.state.data
+      if (!detail) return false
+      return detail.run.stopped || ['implementing', 'testing', 'reviewing'].includes(detail.state) ? 1500 : false
     },
     queryFn: () => api.detail(id),
     // 종료된 실행은 재연결이나 다른 실행의 승인으로 캐시가 무효화되어도 다시 읽지 않습니다.

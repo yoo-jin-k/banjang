@@ -136,7 +136,8 @@ function AgentCard({ api, run, card, active, open }: {
     <button aria-label={title + ' 실행 보기'} aria-pressed={active} onClick={open} title={title}
       className="block w-full text-left rounded-xl border bg-panel p-3 mb-2 hover:bg-raised aria-pressed:border-primary">
       <strong className="block truncate">{title}</strong>
-      <Badge ordered={!!dependencies(data).length} state={run.finished_at ? run.status : data?.state ?? run.status} />
+      <Badge stopped={!run.finished_at && (data?.run.stopped ?? run.stopped)}
+        ordered={!!dependencies(data).length} state={run.finished_at ? run.status : data?.state ?? run.status} />
       <span className="line-clamp-2 my-2 whitespace-pre-wrap">
         {error ? '결과 조회 실패' : String(result?.summary ?? result?.reason ?? (data ? '결과 대기 중' : '조회 중…'))}
       </span>

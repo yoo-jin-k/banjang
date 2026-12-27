@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react'
-import type { AgentChoice, Detail, Run } from './api'
+import { useIsMutating, useMutation, useQueryClient } from '@tanstack/react-query'
+import { RotateCw } from 'lucide-react'
+import { Button } from './components/ui/button'
+import type { AgentChoice, Api, Detail, Run } from './api'
 
 export const labels = {
   created: '대기',
@@ -22,7 +25,35 @@ export const date = (value: string) =>
     minute: '2-digit',
     hour12: false,
   })
-export function Badge({ state, ordered }: { state: Run['status']; ordered?: boolean }) {
+export function ResumeButton({ api, id }: { api: Api; id: string }) {
+  const cache = useQueryClient()
+  const mutationKey = ['resume', id]
+  const pending = useIsMutating({ mutationKey }) > 0
+  const resume = useMutation({
+    mutationKey,
+    mutationFn: () => api.action(id, 'resume'),
+    onSettled: () => Promise.all([
+      cache.invalidateQueries({ queryKey: ['detail', id] }),
+      cache.invalidateQueries({ queryKey: ['runs'] }),
+    ]),
+  })
+  return <>
+    <Button variant="outline" disabled={pending} onClick={() => {
+      if (!cache.isMutating({ mutationKey })) resume.mutate()
+    }}>
+      <RotateCw />
+      이어서 하기
+    </Button>
+    {resume.error && <span className="w-full break-all text-failure text-xs" role="alert">
+      {resume.error.message}
+    </span>}
+  </>
+}
+
+export function Badge({ state, ordered, stopped }: {
+  state: Run['status']; ordered?: boolean; stopped?: boolean
+}) {
+  if (stopped) return <span className="badge text-stopped">멈춤</span>
   if (state === 'created' && ordered) return <span className="badge text-waiting">선행 작업 대기</span>
   const tone =
     state === 'succeeded'

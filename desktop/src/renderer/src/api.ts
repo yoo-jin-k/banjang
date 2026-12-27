@@ -30,6 +30,7 @@ export type Run = {
   id: string
   task: string
   repo: string
+  stopped?: boolean
   status: State | 'running'
   created_at: string
   finished_at: string | null

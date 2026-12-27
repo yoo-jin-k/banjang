@@ -73,6 +73,91 @@ def test_plan_branch_fallback(tmp_path, flow):
     }
 
 
+def assert_stopped(client, key, expected):
+    rows = client.get("/api/runs").json()
+    assert next(row for row in rows if row["id"] == key)["stopped"] is expected
+    assert client.get(f"/api/runs/{key}").json()["run"]["stopped"] is expected
+
+
+def test_stopped_after_restart(tmp_path):
+    db = tmp_path / "db"
+    states = [
+        "created",
+        "implementing",
+        "testing",
+        "reviewing",
+        "awaiting_approval",
+        "merging",
+        "succeeded",
+    ]
+    with closing(EventStore(db)) as store:
+        keys = {}
+        for index, state in enumerate(states):
+            key = keys[state] = store.start_run(state, tmp_path)
+            advance(store, key, *states[: index + 1])
+        store.finish_run(keys["succeeded"], "succeeded")
+
+    with TestClient(create_app(db, "test"), headers=HEADERS) as client:
+        for state, key in keys.items():
+            assert_stopped(client, key, state not in {"awaiting_approval", "succeeded"})
+
+
+def test_runs_isolate_invalid_transition(tmp_path):
+    db = tmp_path / "db"
+    with TestClient(create_app(db, "test"), headers=HEADERS) as client:
+        with closing(EventStore(db)) as store:
+            valid = store.start_run("멈춘 실행", tmp_path)
+            advance(store, valid, "created", "implementing")
+            broken = store.start_run("손상된 실행", tmp_path)
+            advance(store, broken, "implementing", "testing")
+
+        response = client.get("/api/runs")
+        assert response.status_code == 200
+        flags = {row["id"]: row["stopped"] for row in response.json()}
+        assert flags == {broken: False, valid: True}
+
+
+def test_interrupted_before_release_and_resume(tmp_path, monkeypatch):
+    db = tmp_path / "db"
+    with closing(EventStore(db)) as store:
+        key = store.start_run("중단", tmp_path)
+        advance(store, key, "created", "implementing")
+        store.append(key, "worktree_created", {})
+
+    interrupted, resumed, release = Event(), Event(), Event()
+    append = EventStore.append
+
+    def pause_after_append(store, key, event_type, payload):
+        seq = append(store, key, event_type, payload)
+        if event_type == "run_interrupted":
+            interrupted.set()
+            assert release.wait(5)
+        return seq
+
+    def runner(store, key, action, reason):
+        if not interrupted.is_set():
+            raise RuntimeError
+        resumed.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(EventStore, "append", pause_after_append)
+    app = create_app(db, "test", runner=runner)
+    url = f"/api/runs/{key}/resume"
+    with TestClient(app, headers=HEADERS) as client, ThreadPoolExecutor() as pool:
+        for signal, expected, status in [
+            (interrupted, True, 409),
+            (resumed, False, 200),
+        ]:
+            release.clear()
+            request = pool.submit(client.post, url)
+            try:
+                assert signal.wait(5)
+                assert_stopped(client, key, expected)
+            finally:
+                release.set()
+            assert request.result().status_code == status
+
+
 def test_parallel_plan(tmp_path, flow):
     gate = Barrier(3, timeout=5)
     release = Event()
@@ -106,6 +191,8 @@ def test_parallel_plan(tmp_path, flow):
         assert len({row["run_id"] for row in runs}) == 5
         try:
             gate.wait()
+            for row in runs:
+                assert_stopped(client, row["run_id"], False)
             url = "/api/runs/" + runs[-1]["run_id"]
             assert client.get(url).json()["state"] == "created"
             assert client.post(url + "/resume").status_code == 409
@@ -350,6 +437,7 @@ def test_wait_for_both_merges(tmp_path, flow, parallel):
     assert message in result.output
     with session() as client:
         url = f"/api/runs/{c}"
+        assert_stopped(client, c, False)
         assert client.get(url).json()["state"] == "created"
         response = client.post(url + "/resume")
         assert response.status_code == 409
@@ -421,6 +509,7 @@ def test_recover_created_without_autostart(tmp_path, flow, failed):
 
     with TestClient(create_app(db, "test", runner=runner), headers=HEADERS) as client:
         url = "/api/runs/" + ids["b"]
+        assert_stopped(client, ids["b"], not failed)
         assert client.get(url).json()["state"] == ("failed" if failed else "created")
         assert not calls
         if not failed:

@@ -17,15 +17,17 @@ function Activity({ api, item, runs }: { api: Api; item: Conversation; runs: Map
   })
   const states = ids.map((id, i) => {
     const run = runs.get(id)
+    if (!run?.finished_at && (details[i].data?.run.stopped ?? run?.stopped)) return 'stopped'
     return run?.finished_at ? run.status : details[i].data?.state ?? run?.status
   })
   const sending = useIsMutating({ mutationKey: ['chat', item.id, 'send'] })
   const busy = sending > 0 || item.messages.some(turn => turn.dispatch === 'starting') ||
-    states.some(state => state && !['succeeded', 'failed', 'rejected', 'usage_limited', 'awaiting_approval'].includes(state))
+    states.some(state => state && !['stopped', 'succeeded', 'failed', 'rejected', 'usage_limited', 'awaiting_approval'].includes(state))
   return (
     <span className="flex flex-wrap items-center gap-2 text-xs text-muted mt-1">
       {[...new Set([item.lead.kind, ...cards.map(card => card.agent.kind)])].map(kind =>
         <span key={kind} className="rounded-full border bg-panel px-1.5">{kind}</span>)}
+      {states.includes('stopped') && <span className="text-stopped">멈춤</span>}
       {busy && <span className="text-running">진행 중</span>}
       {states.includes('awaiting_approval') && <span className="text-waiting">승인 대기</span>}
     </span>

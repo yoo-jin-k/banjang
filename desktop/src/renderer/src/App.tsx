@@ -45,7 +45,7 @@ import { AgentDialog, warnings, useAgentStatus } from './AgentDialog'
 import { activeConversation, useChat } from './chatStore'
 import { Chat, type DraftInput, MergeAlert, NextTaskNotice, Reports } from './Chat'
 
-import { Badge, labels, date, useNow, workflowAgent } from './RunInfo'
+import { Badge, ResumeButton, labels, date, useNow, workflowAgent } from './RunInfo'
 import { Settings } from './Settings'
 import { Projects } from './Projects'
 import { useBrowser, Preview } from './WorkspaceFiles'
@@ -108,14 +108,14 @@ function Flow({ detail }: { detail: Detail }) {
     <ol aria-label="실행 단계" className="flex items-start w-full">
       {stages.map(([key, title, Icon], i) => (
         <li
-          aria-current={state === key ? 'step' : undefined}
+          aria-current={!detail.run.stopped && state === key ? 'step' : undefined}
           key={key}
           className="stage"
           data-phase={
             i < index
               ? 'done'
               : i === index
-                ? detail.run.finished_at
+                ? detail.run.finished_at || detail.run.stopped
                   ? 'stopped'
                   : 'active'
                 : 'next'
@@ -156,7 +156,7 @@ function RunDetail({ api, id }: { api: Api; id: string }) {
   const results = useQueries({
     queries: parents.map(({ run_id }) => runDetailQuery(api, run_id, data?.state === 'created')),
   })
-  const blocked = data?.state === 'created' && results.some((r) => r.data?.state !== 'succeeded')
+  const blocked = !data?.run.stopped && data?.state === 'created' && results.some((r) => r.data?.state !== 'succeeded')
   if (query.error) return <Failure error={query.error} retry={query.refetch} />
   if (!data) return <Loading />
   const branch = String(
@@ -170,7 +170,7 @@ function RunDetail({ api, id }: { api: Api; id: string }) {
             <h1 title={data.run.task} className="truncate">
               {data.run.task}
             </h1>
-            <Badge state={data.state} ordered={blocked} />
+            <Badge stopped={data.run.stopped} state={data.state} ordered={blocked} />
           </div>
           {parents.length > 0 && (
             <p className="text-xs text-muted break-all">
@@ -190,7 +190,6 @@ function RunDetail({ api, id }: { api: Api; id: string }) {
             api={api}
             id={id}
             detail={data}
-            blocked={blocked}
             ready={diff.isSuccess && !diff.isFetching}
           />
         )}
@@ -259,13 +258,11 @@ function Decisions({
   id,
   detail,
   ready,
-  blocked,
 }: {
   api: Api
   id: string
   detail: Detail
   ready: boolean
-  blocked: boolean
 }) {
   const waiting = detail.state === 'awaiting_approval'
   const cache = useQueryClient()
@@ -379,16 +376,7 @@ function Decisions({
               </dialog>
             )}
           </>
-        ) : (
-          <Button
-            variant="outline"
-            disabled={command.isPending || blocked}
-            onClick={() => command.mutate('resume')}
-          >
-            <RotateCw />
-            이어서 실행하기
-          </Button>
-        )}
+        ) : detail.run.stopped && <ResumeButton api={api} id={id} />}
       </div>
       {command.isPending && (
         <p role="status" className="text-muted text-right">
@@ -767,7 +755,8 @@ function RunBadge({ api, run, ordered }: {
   api: Api; run: Run; ordered?: boolean
 }) {
   const detail = useQuery(runDetailQuery(api, run.id, !run.finished_at)).data
-  return <Badge ordered={ordered || !!dependencies(detail).length}
+  return <Badge stopped={!run.finished_at && (detail?.run.stopped ?? run.stopped)}
+    ordered={ordered || !!dependencies(detail).length}
     state={run.finished_at ? run.status : (detail?.state ?? run.status)} />
 }
 

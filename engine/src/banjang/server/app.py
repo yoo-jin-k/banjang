@@ -16,7 +16,7 @@ from .. import billing, lead, scheduler
 from ..git import GitError, git
 from ..orchestrator import RUN_TIMEOUT
 from ..replay import replay
-from ..state import RunState, is_terminal
+from ..state import InvalidTransition, RunState, is_terminal
 from ..store import EventStore
 from ..usage import UsageCache
 from ..wiring import WAIT_FOR_MERGE, WorkflowRun, dependency_states
@@ -56,14 +56,30 @@ def run_workflow(
     )
 
 
-def detail(store: EventStore, key: str) -> Detail:
+def stopped(store: EventStore, events: list[dict], state: RunState) -> bool:
+    if state == RunState.CREATED:
+        return all(
+            parent == RunState.SUCCEEDED
+            for parent in dependency_states(store, events).values()
+        )
+    return state in {
+        RunState.IMPLEMENTING,
+        RunState.TESTING,
+        RunState.REVIEWING,
+        RunState.MERGING,
+    }
+
+
+def detail(store: EventStore, key: str, *, idle: bool = False) -> Detail:
     with store.conn:
         store.conn.execute("BEGIN")
         row = store.run(key)
         if row is None:
             raise HTTPException(404, "실행을 찾을 수 없습니다.")
         events = store.events(key)
-    snap = replay(events)
+        snap = replay(events)
+        if idle and row["finished_at"] is None:
+            row["stopped"] = stopped(store, events, snap.state)
     return Detail(run=row, state=snap.state, attempt=snap.attempt, events=events)
 
 
@@ -86,10 +102,20 @@ def create_app(
     path = Path(store_path)
     origins = tuple(allowed_origins)
     active: set[str] = set()
+    interrupting: set[str] = set()
     guard = Lock()
     tasks = set()
     limits = WeakValueDictionary()
     logins = Logins()
+
+    def idle(key: str) -> bool:
+        return key not in active or key in interrupting
+
+    def interrupt(store: EventStore, key: str, reason: str) -> None:
+        # 알림을 받은 화면이 예약 해제 전에 조회해도 중단을 볼 수 있어야 합니다.
+        with guard:
+            interrupting.add(key)
+        store.append(key, "run_interrupted", {"reason": reason})
 
     def release_dependents(completed: str | None = None) -> list[str]:
         failures = {
@@ -201,14 +227,33 @@ def create_app(
 
     @app.get("/api/runs")
     def runs() -> RunList:
-        with closing(EventStore(path)) as store:
+        # 예약과 같은 순서로 잠근 뒤 한 시점의 실행 행과 이벤트를 읽습니다.
+        with closing(EventStore(path)) as store, guard, store.conn:
+            store.conn.execute("BEGIN")
             rows = store.conn.execute("SELECT * FROM runs ORDER BY created_at DESC, id")
-            return RunList([dict(row) for row in rows])
+            result = []
+            for row in rows:
+                item = dict(row)
+                key = item["id"]
+                if item["finished_at"] is None and idle(key):
+                    try:
+                        events = store.events(key)
+                        state = replay(events).state
+                        item["stopped"] = stopped(store, events, state)
+                    except (
+                        InvalidTransition,
+                        json.JSONDecodeError,
+                        KeyError,
+                        TypeError,
+                    ):
+                        item["stopped"] = False
+                result.append(item)
+            return RunList(result)
 
     @app.get("/api/runs/{key}")
     def get_run(key: str) -> Detail:
-        with closing(EventStore(path)) as store:
-            return detail(store, key)
+        with closing(EventStore(path)) as store, guard:
+            return detail(store, key, idle=idle(key))
 
     @app.get("/api/runs/{key}/diff")
     def diff(key: str) -> Diff:
@@ -247,6 +292,7 @@ def create_app(
             yield events[0]["payload"].get("plan_id")
         finally:
             with guard:
+                interrupting.discard(key)
                 active.remove(key)
 
     def chat_folder(value: str) -> Path:
@@ -452,11 +498,7 @@ def create_app(
                     snap = replay(events)
                     if app.state.stopping:
                         if not is_terminal(snap.state):
-                            store.append(
-                                key,
-                                "run_interrupted",
-                                {"reason": "앱이 종료되어 멈췄습니다."},
-                            )
+                            interrupt(store, key, "앱이 종료되어 멈췄습니다.")
                         return Result(id=key, state=snap.state)
                     if snap.revising:
                         error = WorkflowRun.open(store, key).failure()
@@ -488,9 +530,7 @@ def create_app(
                     current = detail(store, key)
                     if any(e.type == "worktree_created" for e in current.events):
                         # 재개 가능한 작업 트리와 마지막 완료 단계는 보존합니다.
-                        store.append(
-                            key, "run_interrupted", {"reason": "실행 처리 실패"}
-                        )
+                        interrupt(store, key, "실행 처리 실패")
                     elif not is_terminal(current.state):
                         store.append(
                             key,

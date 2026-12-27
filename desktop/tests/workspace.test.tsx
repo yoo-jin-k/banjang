@@ -205,7 +205,7 @@ test('선택한 순서표를 전송하고 미완료 실행을 재개한다', asy
       return Response.json({ id: 'abc', state: 'created' })
     }
     if (path.endsWith('/runs')) return Response.json(started ? [run] : [])
-    return Response.json({ run, state: 'implementing', attempt: 1, events: [] })
+    return Response.json({ run: { ...run, stopped: true }, state: 'implementing', attempt: 1, events: [] })
   })
   await user.click(await screen.findByRole('button', { name: /선택하기/ }))
   expect(await screen.findByRole('dialog', { name: '새 실행' })).toBeVisible()
@@ -223,7 +223,11 @@ test('선택한 순서표를 전송하고 미완료 실행을 재개한다', asy
       }),
     ),
   )
-  const resume = await screen.findByRole('button', { name: '이어서 실행하기' })
+  const resume = await screen.findByRole('button', { name: '이어서 하기' })
+  expect(screen.getByRole('main').querySelector('header .badge')).toHaveTextContent('멈춤')
+  const steps = screen.getByRole('list', { name: '실행 단계' })
+  expect(steps.querySelector('[data-phase=active]')).toBeNull()
+  expect(steps.querySelector('[data-phase=stopped]')).toHaveTextContent('구현')
   resume.focus()
   await user.keyboard('{Enter}')
   await waitFor(() => expect(sent).toHaveBeenCalledWith('/api/runs/abc/resume', '{}'))
@@ -625,6 +629,100 @@ function seedCards() {
     ],
   })
 }
+
+test('멈춘 카드를 키보드로 재개하고 응답 전 진행 표시를 복원한다', async () => {
+  seedCards()
+  const sent = vi.fn()
+  let stopped = true
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const user = setup(async (path, init) => {
+    if (path === '/api/runs/old/resume') {
+      sent(init.method, init.body)
+      return pending
+    }
+    const old = { ...run, id: 'old', repo: '/work/sample', stopped }
+    if (path === '/api/runs') return Response.json([old])
+    const events = stopped ? [] : [{ seq: 1, type: 'run_resumed', payload: {}, created_at: run.created_at }]
+    return Response.json({ run: old, state: 'implementing', attempt: 1, events })
+  }, 'subscription', true)
+  const card = within(await screen.findByRole('article', { name: 'one' }))
+  const list = within(screen.getByRole('region', { name: '대화 목록' }))
+  const panel = await openPanel(user)
+  expect(await panel.findByText('멈춤')).toBeVisible()
+  expect(list.getByText('멈춤')).toBeVisible()
+  expect(list.queryByText('진행 중')).toBeNull()
+  expect(card.getByText('멈춤')).toBeVisible()
+  expect(card.queryByText('작업 중…')).toBeNull()
+  expect(card.getByText('작업이 멈췄어요. 이어서 하면 멈춘 단계부터 다시 시작해요.')).toBeVisible()
+  const resume = card.getByRole('button', { name: '이어서 하기' })
+  resume.focus()
+  await user.keyboard('{Enter}{Enter}')
+  await waitFor(() => expect(resume).toBeDisabled())
+  expect(sent).toHaveBeenCalledTimes(1)
+  expect(sent).toHaveBeenCalledWith('POST', '{}')
+  stopped = false
+  await card.findByText('작업 중…', {}, { timeout: 3500 })
+  expect(card.queryByText('이어서 하기')).toBeNull()
+  expect(panel.getByText('구현 중')).toBeVisible()
+  expect(list.getByText('진행 중')).toBeVisible()
+  await user.click(card.getByRole('button', { name: '보기' }))
+  expect(await screen.findByRole('list', { name: '실행 단계' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: '이어서 하기' })).toBeNull()
+  finish(Response.json({ id: 'old', state: 'implementing' }))
+})
+
+test('병합 재개 응답과 새 이벤트가 없어도 상세 조회로 카드의 멈춤 표시를 지운다', async () => {
+  seedCards()
+  const old = { ...run, id: 'old', repo: '/work/sample', stopped: true }
+  let stopped = true
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const user = setup(async path => {
+    if (path === '/api/runs/old/resume') {
+      stopped = false
+      return pending
+    }
+    if (path === '/api/runs') return Response.json([old])
+    return Response.json({ run: { ...old, stopped }, state: 'merging', attempt: 1, events: [] })
+  }, 'subscription', true)
+  const card = within(await screen.findByRole('article', { name: 'one' }))
+  const resume = await card.findByRole('button', { name: '이어서 하기' })
+  expect(card.getByText('멈춤')).toBeVisible()
+  await user.click(resume)
+  await waitFor(() => expect(resume).toBeDisabled())
+  expect(await card.findByText('병합 전 테스트 및 병합 중…', {}, { timeout: 3500 })).toBeVisible()
+  expect(card.queryByText('멈춤')).toBeNull()
+  expect(card.queryByRole('button', { name: '이어서 하기' })).toBeNull()
+  finish(Response.json({ id: 'old', state: 'merging' }))
+})
+
+test('대화에서 재개가 거부되면 오류를 표시하고 다시 요청할 수 있다', async () => {
+  vi.stubGlobal('innerWidth', 820)
+  try {
+    seedCards()
+    const old = { ...run, id: 'old', repo: '/work/sample', stopped: true }
+    const sent = vi.fn()
+    const user = setup(async path => {
+      if (path.endsWith('/resume')) {
+        sent(path)
+        return Response.json({ error: { message: '이미 실행 중입니다.' } }, { status: 409 })
+      }
+      if (path === '/api/runs') return Response.json([old])
+      return Response.json({ run: old, state: 'testing', attempt: 1, events: [] })
+    }, 'subscription', true)
+    const card = within(await screen.findByRole('article', { name: 'one' }))
+    const resume = await card.findByRole('button', { name: '이어서 하기' })
+    await user.click(resume)
+    expect(await card.findByRole('alert')).toHaveTextContent('이미 실행 중입니다. (409)')
+    await waitFor(() => expect(resume).toBeEnabled())
+    expect(sent).toHaveBeenCalledTimes(1)
+    await user.click(resume)
+    await waitFor(() => expect(sent).toHaveBeenCalledTimes(2))
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
 
 test('미실행 카드의 편집 내용만 보내고 접수 중 중복 실행을 막는다', async () => {
   seedCards()
@@ -1377,7 +1475,7 @@ test('선행 작업이 병합되지 않으면 실행 상세에서 재개를 막�
     })
   })
   expect(await screen.findByText(/선행 작업이 병합될 때까지 기다려 주세요/)).toBeVisible()
-  expect(screen.getByText('이어서 실행하기')).toBeDisabled()
+  expect(screen.queryByRole('button', { name: '이어서 하기' })).not.toBeInTheDocument()
 })
 
 test('선행 관계가 있거나 필드가 없는 이전 카드도 복원한다', async () => {

@@ -35,6 +35,11 @@
             }
           ],
           "title": "Finished At"
+        },
+        "stopped": {
+          "default": false,
+          "title": "Stopped",
+          "type": "boolean"
         }
       },
       "required": [

@@ -1,4 +1,5 @@
 import { descriptions, roles, useNames } from './names'
+import { ResumeButton } from './RunInfo'
 import { Revision, useRevision } from './Revision'
 import { revisionSeq, runDetailQuery } from './runDetailQuery'
 import { useEffect, useImperativeHandle, useRef, useState } from 'react'
@@ -413,8 +414,8 @@ export function NextTaskNotice({ api, id }: { api: Api; id: string }) {
   return next ? <span>병합하면 다음 작업이 시작됩니다.</span> : null
 }
 
-function Decision({ api, id, view, inline = false }: {
-  api: Api; id: string; view: (id: string) => void; inline?: boolean
+function Decision({ api, id, view, inline = false, reported }: {
+  api: Api; id: string; view: (id: string) => void; inline?: boolean; reported?: boolean
 }) {
   const cache = useQueryClient()
   const revision = useRevision(id)
@@ -428,6 +429,14 @@ function Decision({ api, id, view, inline = false }: {
       cache.invalidateQueries({ queryKey: ['runs'] }),
     ]),
   })
+  if (detail.data?.run.stopped) return inline ? <>
+    <p role="status" className="w-full text-sm text-stopped break-words">
+      작업이 멈췄어요. 이어서 하면 멈춘 단계부터 다시 시작해요.
+    </p>
+    <ResumeButton api={api} id={id} />
+    <Button variant="outline" onClick={() => view(id)}>보기</Button>
+  </> : null
+  if (reported) return null
   const state = detail.data?.state ?? action.data?.state
   const merging = state === 'merging' || (action.isPending && action.variables === 'approve')
   const progress = state === 'implementing' ? '작업 중…' : state === 'testing' ? '테스트 중…'
@@ -793,9 +802,7 @@ export function Chat({
                               <>
                                 {renderStatus(card.runId, !!card.depends_on?.length)}
                                 <code className="text-xs text-muted break-all">{card.runId}</code>
-                                {!reported && (
-                                  <Decision api={api} id={card.runId} view={view} inline />
-                                )}
+                                <Decision api={api} id={card.runId} view={view} inline reported={reported} />
                               </>
                             )}
                           </div>
