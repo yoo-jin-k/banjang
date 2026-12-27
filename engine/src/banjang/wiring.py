@@ -251,12 +251,14 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
         )
         return set(status.split("\0")) - {""}
 
-    def prepare(*, before_agent=False):
+    def prepare(*, before_agent=False, merging=False):
         if not tests or not tests.setup:
             return None
         before = changes()
         if before_agent and before:
             return None
+        if not merging:
+            steps.check_running()
         result = execute(tests.setup, tests.setup_timeout_seconds)
         if changes() - before:
             return _failure(
@@ -281,6 +283,7 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
             prompt += f"\n테스트 명령: {command}을 실행해 확인할 수 있습니다"
             if adapter is claude:
                 options["allowed_commands"] = [command]
+        steps.check_running()
         result = adapter.run_agent(
             prompt,
             worktree.path,
@@ -295,11 +298,13 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
             steps.cost["cost_kind"] = "estimated"
         return result
 
-    def run_tests():
+    def run_tests(*, merging=False):
         if tests is None:
             return CommandResult([], 0, "", "")
-        if failed := prepare():
+        if failed := prepare(merging=merging):
             return failed
+        if not merging:
+            steps.check_running()
         return execute(tests.command, tests.timeout_seconds)
 
     def review(task=workflow.task):
@@ -322,7 +327,7 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
         lambda: merge_worktree(
             worktree,
             workflow.title or commit_title(workflow.task, workflow.name),
-            run_tests,
+            lambda: run_tests(merging=True),
         ),
         review_task=review,
         test_success="테스트 생략" if skipped else "테스트 통과",
@@ -391,9 +396,9 @@ class WorkflowRun:
         parents = dependency_states(store, events)
         if any(state != RunState.SUCCEEDED for state in parents.values()):
             raise ValueError(WAIT_FOR_MERGE)
-        if replay(events).state == RunState.CREATED and not any(
-            e["type"] == "worktree_created" for e in events
-        ):
+        state = replay(events).state
+        has_worktree = any(e["type"] == "worktree_created" for e in events)
+        if state == RunState.CREATED and not has_worktree:
             for event in events:
                 if event["type"] == "workflow_loaded":
                     config = event["payload"]["workflow"]
@@ -402,6 +407,18 @@ class WorkflowRun:
                     return cls.start(
                         store, Workflow.model_validate(config), run_id=run_id
                     )
+        if has_worktree and state in {
+            RunState.CREATED,
+            RunState.IMPLEMENTING,
+            RunState.TESTING,
+            RunState.REVIEWING,
+        }:
+            last = events[-1]
+            if not (
+                last["type"] == "state_changed"
+                and last["payload"]["from"] == "awaiting_approval"
+            ):
+                store.append_events(run_id, [("run_resumed", {})], len(events))
         return cls.open(store, run_id)
 
     @classmethod
@@ -422,9 +439,12 @@ class WorkflowRun:
             (
                 event["created_at"]
                 for event in reversed(events)
-                if event["type"] == "state_changed"
-                and event["payload"]["from"] in {"created", "awaiting_approval"}
-                and event["payload"]["to"] == "implementing"
+                if event["type"] == "run_resumed"
+                or (
+                    event["type"] == "state_changed"
+                    and event["payload"]["from"] in {"created", "awaiting_approval"}
+                    and event["payload"]["to"] == "implementing"
+                )
             ),
             next(e["created_at"] for e in events if e["type"] == "worktree_created"),
         )
@@ -487,7 +507,10 @@ class WorkflowRun:
         self,
         action: Literal["resume", "approve", "reject"] = "resume",
         reason: str = "",
+        *,
+        check_running: Callable[[], None] = lambda: None,
     ) -> RunSnapshot:
+        check_running()
         subscription = self.workflow.billing is billing.BillingMode.SUBSCRIPTION
         if action == "resume" and subscription:
             state = replay(self.store.events(self.run_id)).state
@@ -499,6 +522,7 @@ class WorkflowRun:
                 record_check(self.store, self.run_id, check)
         steps = build_steps(self.workflow, self.worktree)
         steps.failure = self.failure
+        steps.check_running = check_running
         engine = Orchestrator(self.store, steps, self.workflow.limits.max_retries)
         if action == "approve":
             snap = engine.approve(self.run_id)

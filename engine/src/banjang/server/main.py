@@ -10,7 +10,13 @@ from .models import Ready
 def serve(db: Path, port: int = 0) -> None:
     token = secrets.token_urlsafe(32)
 
+    app = create_app(db, token)
+
     class LocalServer(uvicorn.Server):
+        def handle_exit(self, sig, frame):
+            app.state.stopping = True
+            super().handle_exit(sig, frame)
+
         async def startup(self, sockets=None):
             await super().startup(sockets=sockets)
             if self.started:
@@ -19,7 +25,7 @@ def serve(db: Path, port: int = 0) -> None:
                 print(ready.model_dump_json(), flush=True)
 
     config = uvicorn.Config(
-        create_app(db, token),
+        app,
         host="127.0.0.1",
         port=port,
         access_log=False,

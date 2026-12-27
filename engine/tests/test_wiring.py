@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from banjang.git import GitError, git
+from banjang.orchestrator import Orchestrator
 from banjang.state import RunState
 from banjang.store import EventStore
 from banjang.wiring import WorkflowRun, build_steps, commit_title, parse_review
@@ -43,6 +44,75 @@ def job(tmp_path, flow):
                 from banjang.git import remove_worktree
 
                 remove_worktree(run.worktree)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [RunState.CREATED, RunState.IMPLEMENTING, RunState.TESTING, RunState.REVIEWING],
+    ids=lambda state: state.value,
+)
+def test_resume_next_day_keeps_changes(job, monkeypatch, state):
+    class Interrupted(Exception):
+        pass
+
+    execute = Orchestrator._execute
+
+    def interrupt(engine, task, snap):
+        if snap.state is state:
+            raise Interrupted
+        return execute(engine, task, snap)
+
+    if state is not RunState.CREATED:
+        with monkeypatch.context() as patch:
+            patch.setattr(Orchestrator, "_execute", interrupt)
+            with pytest.raises(Interrupted):
+                job.execute()
+        last = job.store.events(job.run_id)[-1]
+        assert last["type"] == "step_started"
+        assert last["payload"]["step"] == state.value
+
+    change = job.worktree.path / "draft.txt"
+    change.write_text("중단 전 변경")
+
+    class Tomorrow(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz) + timedelta(days=1)
+
+    monkeypatch.setattr("banjang.wiring.datetime", Tomorrow)
+    monkeypatch.setattr("banjang.store._now", lambda: Tomorrow.now(UTC).isoformat())
+    resumed = WorkflowRun.resume_job(job.store, job.run_id)
+    assert resumed.execute().state is RunState.AWAITING_APPROVAL
+    assert job.worktree.path.is_dir()
+    assert change.read_text() == "중단 전 변경"
+
+
+def test_resumed_deadline_survives_reopen_and_expires(job, monkeypatch):
+    now = datetime.now(UTC) + timedelta(days=1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("banjang.wiring.datetime", Clock)
+    monkeypatch.setattr("banjang.store._now", lambda: now.isoformat())
+    resumed = WorkflowRun.resume_job(job.store, job.run_id)
+    timeout = job.workflow.limits.run_timeout_seconds
+    assert resumed.deadline == now + timedelta(seconds=timeout)
+    now = resumed.deadline + timedelta(seconds=1)
+    reopened = WorkflowRun.open(job.store, job.run_id)
+    assert reopened.deadline == resumed.deadline
+    assert reopened.execute().state is RunState.FAILED
+    assert reasons(job)[-1] == "실행 시간 초과"
+
+
+def test_revision_starts_only_one_deadline(job):
+    assert job.execute().state is RunState.AWAITING_APPROVAL
+    job.revise("추가 요청")
+    resumed = WorkflowRun.resume_job(job.store, job.run_id)
+    assert resumed.deadline == job.deadline
+    assert not any(e["type"] == "run_resumed" for e in job.store.events(job.run_id))
 
 
 def test_approval(job):

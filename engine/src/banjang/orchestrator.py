@@ -35,6 +35,7 @@ class Steps:
     merge_success: str = "병합 성공"
     test_success: str = "테스트 통과"
     review_task: Callable[[str], ReviewResult] | None = None
+    check_running: Callable[[], None] = lambda: None
 
 
 class Orchestrator:
@@ -65,6 +66,7 @@ class Orchestrator:
         transition(state, target)
         if error := self.steps.failure():
             target, reason = RunState.FAILED, error
+        self.steps.check_running()
         self.store.append_events(
             run_id,
             [
@@ -89,6 +91,7 @@ class Orchestrator:
                 if run["finished_at"] is None:
                     self.store.finish_run(run_id, state.value)
                 return snap
+            self.steps.check_running()
             error = self.steps.failure()
             if not error and state is RunState.AWAITING_APPROVAL:
                 return snap
@@ -100,6 +103,7 @@ class Orchestrator:
             elif state is RunState.CREATED:
                 target, reason = RunState.IMPLEMENTING, "작업 시작"
             else:
+                self.steps.check_running()
                 step = {"step": state.value, "attempt": snap.attempt}
                 self.store.append_events(
                     run_id,
@@ -107,6 +111,7 @@ class Orchestrator:
                     seq,
                 )
                 seq += 1
+                self.steps.check_running()
                 self.steps.cost.clear()
                 target, reason = self._execute(run["task"], snap)
                 if snap.revising or not is_terminal(target):
@@ -129,6 +134,9 @@ class Orchestrator:
             if state is RunState.CREATED:
                 change["max_retries"] = self.max_retries
             batch.append(("state_changed", change))
+            # 원본에 이미 반영됐을 수 있는 병합 결과는 종료 중에도 남깁니다.
+            if state is not RunState.MERGING:
+                self.steps.check_running()
             self.store.append_events(run_id, batch, seq)
 
     def _execute(self, task: str, snap: RunSnapshot) -> tuple[RunState, str]:

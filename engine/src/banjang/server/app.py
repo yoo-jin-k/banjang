@@ -2,9 +2,9 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Callable
-from contextlib import asynccontextmanager, closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from pathlib import Path
-from threading import Lock, Semaphore
+from threading import Event, Lock, Semaphore
 from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -48,8 +48,12 @@ from .project_tests import parse_command, project_settings
 Runner = Callable[[EventStore, str, str, str], None]
 
 
-def run_workflow(store: EventStore, key: str, action: str, reason: str):
-    WorkflowRun.resume_job(store, key).execute(action, reason)
+def run_workflow(
+    store: EventStore, key: str, action: str, reason: str, *, check_running=lambda: None
+):
+    WorkflowRun.resume_job(store, key).execute(
+        action, reason, check_running=check_running
+    )
 
 
 def detail(store: EventStore, key: str) -> Detail:
@@ -147,6 +151,7 @@ def create_app(
         openapi_url=None,
         redirect_slashes=False,
     )
+    app.state.stopping = False
 
     @app.middleware("http")
     async def access(request: Request, call_next):
@@ -401,6 +406,15 @@ def create_app(
         initial: bool = False,
         accepted: asyncio.Future | None = None,
     ) -> Result:
+        def check_running():
+            # 자식이 먼저 끝나도 메인 루프가 같은 그룹의 종료 신호를 처리할 기회를 줍니다.
+            if not app.state.stopping:
+                ready = Event()
+                loop.call_soon_threadsafe(ready.set)
+                ready.wait()
+            if app.state.stopping:
+                raise InterruptedError
+
         processed = False
         try:
             with (
@@ -421,16 +435,29 @@ def create_app(
                     action, reason = "resume", ""
                 processed = True
                 try:
+                    limit = nullcontext()
                     if plan_id and action == "resume":
                         with guard:
                             limit = limits.setdefault(plan_id, Semaphore(2))
-                        with limit:
+                    with limit:
+                        check_running()
+                        if runner is run_workflow:
+                            run_workflow(
+                                store, key, action, reason, check_running=check_running
+                            )
+                        else:
                             runner(store, key, action, reason)
-                    else:
-                        runner(store, key, action, reason)
                 except Exception as exc:
                     events = store.events(key)
                     snap = replay(events)
+                    if app.state.stopping:
+                        if not is_terminal(snap.state):
+                            store.append(
+                                key,
+                                "run_interrupted",
+                                {"reason": "앱이 종료되어 멈췄습니다."},
+                            )
+                        return Result(id=key, state=snap.state)
                     if snap.revising:
                         error = WorkflowRun.open(store, key).failure()
                         recoverable = error in {None, RUN_TIMEOUT}
@@ -481,7 +508,7 @@ def create_app(
             if initial and not processed:
                 with guard:
                     active.discard(key)
-            if processed:
+            if processed and not app.state.stopping:
                 for child in release_dependents(key):
                     loop.call_soon_threadsafe(start_background, child)
 

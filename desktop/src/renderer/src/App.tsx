@@ -71,6 +71,7 @@ const eventLabels: Record<string, string> = {
   worktree_removed: '작업 트리 정리',
   run_finished: '실행 종료',
   run_interrupted: '실행 중단',
+  run_resumed: '실행 재개',
 }
 function Loading() {
   return (
