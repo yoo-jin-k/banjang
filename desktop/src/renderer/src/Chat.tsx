@@ -908,12 +908,14 @@ export function Chat({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 mt-2 text-muted text-xs">
-            <p className="w-full break-words">{auto ? autoHelp : askHelp}</p>
+            {/* 상태 문구가 사라질 때 버튼이 움직이지 않도록 도움말과 같은 줄에 표시합니다. */}
+            <p className="w-full break-words">
+              {reason ? <span role="status">{reason}</span> : auto ? autoHelp : askHelp}
+            </p>
             {folderButton}
             {repo && !path && <ProjectTestButton key={repo} api={api} repo={repo} />}
             {!repo && <span>폴더 없이 일반 대화 중, 작업을 맡기려면 폴더를 고르세요</span>}
             {repo && !hasPendingCards && workflowButton}
-            {reason && <span role="status">{reason}</span>}
             {choose.error && <span role="alert">순서표를 열 수 없습니다. 다시 선택하세요.</span>}
             {folder.error && <span role="alert">폴더를 열 수 없습니다. 다시 선택하세요.</span>}
           </div>

@@ -2114,6 +2114,26 @@ test('조회 실패 후 재시도하며 저장 중에는 중복 제출과 Esc �
   await waitFor(() => expect(screen.getByLabelText('메시지')).toHaveFocus())
 })
 
+test('로그인 확인 중에는 도움말 자리에 상태를 표시하고 확인 후 도움말로 돌아옵니다', async () => {
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  openChat(async () => Response.json({}), undefined, pending)
+  const chat = chatArea()
+  const help = '일꾼에게 맡기기 전에 확인해요'
+  const status = await chat.findByText('반장 로그인을 확인하고 있습니다.')
+  const line = status.closest('p')
+  expect(status).toHaveAttribute('role', 'status')
+  expect(chat.queryByText(help)).toBeNull()
+
+  finish(Response.json({
+    billing_mode: 'subscription',
+    agents: [{ agent: currentChat().lead.kind, method: 'subscription', detail: '' }],
+  }))
+  expect(await chat.findByText(help)).toBe(line)
+  expect(line).not.toHaveAttribute('role', 'status')
+  expect(status).not.toBeInTheDocument()
+})
+
 test('로그인 확인 중에도 프로젝트 추가 후 Enter를 누르면 폴더 선택창이 다시 열리지 않습니다', async () => {
   const user = openChat(async () => Response.json({}), undefined, new Promise<Response>(() => undefined))
   const choose = vi.spyOn(window.banjang, 'chooseFolder')
