@@ -204,9 +204,9 @@ def test_stop_while_waiting_for_slot(tmp_path, flow, monkeypatch):
     waiting = Event()
 
     class BusySlots(Semaphore):
-        def __enter__(self):
+        def acquire(self, blocking=True, timeout=None):
             waiting.set()
-            assert self.acquire(timeout=2)
+            return super().acquire(blocking, timeout)
 
     slots = BusySlots(0)
     monkeypatch.setattr("banjang.server.app.Semaphore", lambda count: slots)

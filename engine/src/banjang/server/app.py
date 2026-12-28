@@ -2,7 +2,8 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Callable
-from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
+from concurrent.futures import Future
+from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 from threading import Event, Lock, Semaphore
 from weakref import WeakValueDictionary
@@ -10,6 +11,7 @@ from weakref import WeakValueDictionary
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteError
 
 from .. import billing, lead, scheduler
@@ -19,7 +21,7 @@ from ..replay import replay
 from ..state import InvalidTransition, RunState, is_terminal
 from ..store import EventStore
 from ..usage import UsageCache
-from ..wiring import WAIT_FOR_MERGE, WorkflowRun, dependency_states
+from ..wiring import WAIT_FOR_MERGE, WorkflowRun, dependency_states, discard_job
 from ..workflow import Tests, Workflow, load_workflow, normalize_branch
 from . import auth, workspace
 from .login import Logins
@@ -44,6 +46,9 @@ from .models import (
     Usage,
 )
 from .project_tests import parse_command, project_settings
+
+STOP_TIMEOUT_SECONDS = 10
+STOPPABLE = {RunState.IMPLEMENTING, RunState.TESTING, RunState.REVIEWING}
 
 Runner = Callable[[EventStore, str, str, str], None]
 
@@ -103,13 +108,15 @@ def create_app(
     origins = tuple(allowed_origins)
     active: set[str] = set()
     interrupting: set[str] = set()
+    discarding: set[str] = set()
+    stops: dict[str, Future[Result]] = {}
     guard = Lock()
     tasks = set()
     limits = WeakValueDictionary()
     logins = Logins()
 
     def idle(key: str) -> bool:
-        return key not in active or key in interrupting
+        return key not in active or key in interrupting or key in discarding
 
     def interrupt(store: EventStore, key: str, reason: str) -> None:
         # 알림을 받은 화면이 예약 해제 전에 조회해도 중단을 볼 수 있어야 합니다.
@@ -275,6 +282,15 @@ def create_app(
             if not events:
                 raise HTTPException(404, "실행을 찾을 수 없습니다.")
             state = replay(events).state
+            if action == "discard":
+                if state == RunState.MERGING:
+                    message = (
+                        "원본에 합치던 작업은 버릴 수 없습니다. "
+                        "이어서 하기를 눌러 주세요."
+                    )
+                    raise HTTPException(409, message)
+                if not stopped(store, events, state) or store.run(key)["finished_at"]:
+                    raise HTTPException(409, "멈춘 작업만 버릴 수 있습니다.")
             if initial and state != RunState.CREATED:
                 raise HTTPException(409, "이미 시작한 작업입니다.")
             if is_terminal(state) or (
@@ -288,12 +304,33 @@ def create_app(
             ):
                 raise HTTPException(409, WAIT_FOR_MERGE)
             active.add(key)
+            if action == "discard":
+                # 정리 중 상세 조회가 멈춘 작업을 실행 중으로 표시하지 않게 합니다.
+                discarding.add(key)
         try:
             yield events[0]["payload"].get("plan_id")
         finally:
             with guard:
                 interrupting.discard(key)
+                discarding.discard(key)
                 active.remove(key)
+                if pending := stops.pop(key, None):
+                    state = replay(store.events(key)).state
+                    pending.set_result(Result(id=key, state=state))
+
+    @contextmanager
+    def slot(plan_id, check_running):
+        if not plan_id:
+            yield
+            return
+        with guard:
+            limit = limits.setdefault(plan_id, Semaphore(2))
+        while not limit.acquire(timeout=0.1):
+            check_running()
+        try:
+            yield
+        finally:
+            limit.release()
 
     def chat_folder(value: str) -> Path:
         folder = Path(value)
@@ -458,8 +495,9 @@ def create_app(
                 ready = Event()
                 loop.call_soon_threadsafe(ready.set)
                 ready.wait()
-            if app.state.stopping:
-                raise InterruptedError
+            with guard:
+                if app.state.stopping or key in stops:
+                    raise InterruptedError
 
         processed = False
         try:
@@ -467,6 +505,17 @@ def create_app(
                 closing(EventStore(path)) as store,
                 reserve(store, key, action, initial) as plan_id,
             ):
+                if action == "discard":
+                    try:
+                        discard_job(store, key)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        message = (
+                            "작업 폴더를 정리하지 못했습니다. "
+                            "잠시 후 다시 시도해 주세요."
+                        )
+                        raise HTTPException(409, message) from exc
+                    processed = True
+                    return Result(id=key, state=RunState.REJECTED)
                 if action == "revise":
                     assert accepted is not None
                     try:
@@ -481,11 +530,7 @@ def create_app(
                     action, reason = "resume", ""
                 processed = True
                 try:
-                    limit = nullcontext()
-                    if plan_id and action == "resume":
-                        with guard:
-                            limit = limits.setdefault(plan_id, Semaphore(2))
-                    with limit:
+                    with slot(plan_id if action == "resume" else None, check_running):
                         check_running()
                         if runner is run_workflow:
                             run_workflow(
@@ -496,6 +541,12 @@ def create_app(
                 except Exception as exc:
                     events = store.events(key)
                     snap = replay(events)
+                    with guard:
+                        requested = key in stops
+                    if requested and isinstance(exc, InterruptedError):
+                        if snap.state in STOPPABLE:
+                            interrupt(store, key, "사용자가 멈췄습니다.")
+                        return Result(id=key, state=snap.state)
                     if app.state.stopping:
                         if not is_terminal(snap.state):
                             interrupt(store, key, "앱이 종료되어 멈췄습니다.")
@@ -646,6 +697,41 @@ def create_app(
     @app.post("/api/runs/{key}/reject")
     async def reject(key: str, body: RejectRequest) -> Result:
         return await process(key, "reject", body.reason)
+
+    def request_stop(key: str) -> Future[Result]:
+        with closing(EventStore(path)) as store, guard:
+            events = store.events(key)
+            if not events:
+                raise HTTPException(404, "실행을 찾을 수 없습니다.")
+            state = replay(events).state
+            if state == RunState.MERGING:
+                raise HTTPException(409, "원본에 합치는 중에는 멈출 수 없습니다.")
+            if state == RunState.AWAITING_APPROVAL:
+                raise HTTPException(409, "이미 승인을 기다리고 있습니다.")
+            if is_terminal(state):
+                raise HTTPException(409, "이미 끝난 작업입니다.")
+            if state not in STOPPABLE:
+                raise HTTPException(409, "아직 작업을 시작하지 않았습니다.")
+            if key not in active or key in discarding:
+                raise HTTPException(409, "현재 실행 중인 작업이 아닙니다.")
+            return stops.setdefault(key, Future())
+
+    @app.post("/api/runs/{key}/stop")
+    async def stop(key: str) -> Result:
+        # 한 요청이 끊어져도 같은 예약을 기다리는 다른 요청은 유지합니다.
+        try:
+            async with asyncio.timeout(STOP_TIMEOUT_SECONDS):
+                # 실행 자리를 기다리는 작업이 실행용 스레드를 모두 써도 접수합니다.
+                pending = await run_in_threadpool(request_stop, key)
+                return await asyncio.shield(asyncio.wrap_future(pending))
+        except TimeoutError as exc:
+            message = "아직 멈추는 중입니다. 잠시 후 확인해 주세요."
+            raise HTTPException(409, message) from exc
+
+    @app.post("/api/runs/{key}/discard")
+    async def discard(key: str) -> Result:
+        loop = asyncio.get_running_loop()
+        return await run_in_threadpool(execute, loop, key, "discard")
 
     @app.post("/api/runs/{key}/resume")
     async def resume(key: str) -> Result:

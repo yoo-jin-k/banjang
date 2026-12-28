@@ -11,10 +11,22 @@ from banjang.state import (
 
 def test_transition_matrix():
     expected = {
-        "created": {"implementing", "failed"},
-        "implementing": {"testing", "failed", "usage_limited", "awaiting_approval"},
-        "testing": {"reviewing", "implementing", "failed", "awaiting_approval"},
-        "reviewing": {"awaiting_approval", "implementing", "failed"},
+        "created": {"implementing", "failed", "rejected"},
+        "implementing": {
+            "testing",
+            "failed",
+            "usage_limited",
+            "awaiting_approval",
+            "rejected",
+        },
+        "testing": {
+            "reviewing",
+            "implementing",
+            "failed",
+            "awaiting_approval",
+            "rejected",
+        },
+        "reviewing": {"awaiting_approval", "implementing", "failed", "rejected"},
         "awaiting_approval": {"implementing", "merging", "rejected", "failed"},
         "merging": {"succeeded", "failed", "awaiting_approval"},
     }

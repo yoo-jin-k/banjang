@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 from ..billing import BillingMode, agent_env
@@ -120,7 +121,9 @@ def run_agent(
     add_dir: Path | None = None,
     billing: BillingMode = BillingMode.SUBSCRIPTION,
     allowed_commands: list[str] | None = None,
+    check_running: Callable[[], None] | None = None,
 ) -> AgentResult:
+    options = {"check_running": check_running} if check_running else {}
     env = agent_env(billing)
     path = find_tool("claude", env)
     if path is None:
@@ -134,5 +137,5 @@ def run_agent(
         allowed_commands=allowed_commands,
     )
     args[0] = path
-    raw = run_command(args, cwd, timeout=timeout, env=env)
+    raw = run_command(args, cwd, timeout=timeout, env=env, **options)
     return parse_agent_output(raw)

@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 from ..billing import BillingMode, agent_env
@@ -93,7 +94,9 @@ def run_agent(
     read_only: bool = False,
     skip_git_check: bool = False,
     billing: BillingMode = BillingMode.SUBSCRIPTION,
+    check_running: Callable[[], None] | None = None,
 ) -> AgentResult:
+    options = {"check_running": check_running} if check_running else {}
     env = agent_env(billing)
     path = find_tool("codex", env)
     if path is None:
@@ -103,4 +106,5 @@ def run_agent(
         prompt, cwd, model, read_only=read_only, skip_git_check=skip_git_check
     )
     args[0] = path
-    return parse_codex_output(run_command(args, cwd, timeout=timeout, env=env))
+    raw = run_command(args, cwd, timeout=timeout, env=env, **options)
+    return parse_codex_output(raw)

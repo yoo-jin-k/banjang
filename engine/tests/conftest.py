@@ -49,6 +49,7 @@ def flow(tmp_path, monkeypatch):
         billing,
         read_only=False,
         allowed_commands=None,
+        check_running=None,
     ):
         assert cwd != repo and model == "test" and timeout == 13
         if read_only:

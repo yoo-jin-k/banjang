@@ -15,12 +15,15 @@ class RunState(Enum):
 
 
 TRANSITIONS: dict[RunState, frozenset[RunState]] = {
-    RunState.CREATED: frozenset({RunState.IMPLEMENTING, RunState.FAILED}),
+    RunState.CREATED: frozenset(
+        {RunState.IMPLEMENTING, RunState.FAILED, RunState.REJECTED}
+    ),
     RunState.IMPLEMENTING: frozenset(
         {
             RunState.TESTING,
             RunState.USAGE_LIMITED,
             RunState.FAILED,
+            RunState.REJECTED,
             RunState.AWAITING_APPROVAL,
         }
     ),
@@ -29,11 +32,17 @@ TRANSITIONS: dict[RunState, frozenset[RunState]] = {
             RunState.REVIEWING,
             RunState.IMPLEMENTING,
             RunState.FAILED,
+            RunState.REJECTED,
             RunState.AWAITING_APPROVAL,
         }
     ),
     RunState.REVIEWING: frozenset(
-        {RunState.AWAITING_APPROVAL, RunState.IMPLEMENTING, RunState.FAILED}
+        {
+            RunState.AWAITING_APPROVAL,
+            RunState.IMPLEMENTING,
+            RunState.FAILED,
+            RunState.REJECTED,
+        }
     ),
     RunState.AWAITING_APPROVAL: frozenset(
         {RunState.IMPLEMENTING, RunState.MERGING, RunState.REJECTED, RunState.FAILED}

@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import re
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -48,6 +49,43 @@ def dependency_states(store: EventStore, events: list[dict]) -> dict[str, RunSta
                 for parent in event["payload"]["depends_on"]
             }
     return {}
+
+
+def discard_job(store: EventStore, key: str) -> None:
+    events = store.events(key)
+    state = replay(events).state
+    if state not in {
+        RunState.CREATED,
+        RunState.IMPLEMENTING,
+        RunState.TESTING,
+        RunState.REVIEWING,
+    }:
+        raise ValueError("멈춘 작업만 버릴 수 있습니다.")
+    payload = {
+        "from": state.value,
+        "to": RunState.REJECTED.value,
+        "reason": "멈춘 작업을 버렸습니다.",
+    }
+    changes = [("state_changed", payload)]
+    data = next(
+        (e["payload"] for e in events if e["type"] == "worktree_created"),
+        None,
+    )
+    if data is not None:
+        wt = Worktree(Path(store.run(key)["repo"]), Path(data["path"]), data["branch"])
+        try:
+            wt.path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not matches_worktree(wt):
+                raise RuntimeError("등록된 작업 폴더와 일치하지 않습니다.")
+            remove_worktree(wt)
+            if wt.path.exists() or wt.path.is_symlink():
+                raise RuntimeError("작업 폴더가 남아 있습니다.")
+        changes.append(("worktree_removed", {"branch": wt.branch}))
+    store.append_events(key, changes, len(events))
+    store.finish_run(key, RunState.REJECTED.value)
 
 
 def parse_review(text: str) -> ReviewResult:
@@ -125,6 +163,141 @@ def merge_worktree(
         return _failure(f"병합 준비 실패: {exc}")
 
 
+def _commit_changes(path: Path, message: str) -> None:
+    git(path, "add", "-A")
+    git(path, "commit", "-m", message)
+
+
+def _merge_original(path: Path, message: str, original: str) -> CommandResult:
+    return run_command(
+        [
+            "git",
+            "merge",
+            "--no-edit",
+            "--no-overwrite-ignore",
+            "--no-autostash",
+            "--commit",
+            "-m",
+            f"{message} - 원본 변경 병합",
+            original,
+        ],
+        path,
+        env=with_search_path(os.environ),
+    )
+
+
+_MARKERS = re.compile(rb"^(<{7,}|={7,}|>{7,}|[|]{7,})(?=\s|$)", re.MULTILINE)
+
+
+def _markers(file: Path) -> set[bytes]:
+    if file.is_symlink() or not file.is_file():
+        return set()
+    return {match[:1] for match in _MARKERS.findall(file.read_bytes())}
+
+
+def _remember_conflicts(path: Path, original: str) -> None:
+    status = git(path, "status", "--porcelain", "--no-renames", "-z")
+    files = []
+    unsupported = []
+    for entry in status.split("\0"):
+        code, name = entry[:2], entry[3:]
+        if "U" not in code and code not in {"AA", "DD"}:
+            continue
+        files.append(name)
+        required = {b"<", b"=", b">"}
+        if code not in {"UU", "AA"} or not required.issubset(_markers(path / name)):
+            unsupported.append(name)
+    if unsupported:
+        raise ValueError(f"직접 합쳐야 하는 충돌입니다: {', '.join(unsupported)}")
+    if not files:
+        raise ValueError("병합할 충돌 파일을 확인할 수 없습니다.")
+    # add 이후 커밋이 실패해도 원래 충돌 파일과 병합 대상을 확인합니다.
+    record = _git_path(path, "banjang-conflicts")
+    temporary = record.with_suffix(".tmp")
+    try:
+        temporary.write_text(json.dumps([original, files]))
+        temporary.replace(record)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _resolution_pending(path: Path) -> bool:
+    if _git_path(path, "MERGE_HEAD").exists():
+        return True
+    record = _git_path(path, "banjang-conflicts")
+    if not record.exists():
+        return False
+    # 병합 커밋 직후 종료된 경우에만 남은 기록을 정리합니다.
+    try:
+        original, _ = json.loads(record.read_text())
+    except (TypeError, ValueError):
+        return True
+    if not isinstance(original, str) or not re.fullmatch("[0-9a-f]{40,64}", original):
+        return True
+    if not _ancestor(path, original, "HEAD"):
+        return True
+    record.unlink()
+    return False
+
+
+def _start_resolution(wt: Worktree, message: str) -> None:
+    path = wt.path
+    pending = _git_path(path, "MERGE_HEAD")
+    record = _git_path(path, "banjang-conflicts")
+    if pending.exists():
+        original = pending.read_text().strip()
+        if not record.exists():
+            _remember_conflicts(path, original)
+        elif json.loads(record.read_text())[0] != original:
+            raise ValueError("병합 대상 커밋이 바뀌었습니다.")
+        return
+    if record.exists():
+        raise ValueError("진행 중이던 병합을 확인할 수 없습니다.")
+    original = git(wt.repo, "rev-parse", "HEAD").strip()
+    if _dirty(path):
+        _commit_changes(path, message)
+    try:
+        result = _merge_original(path, message, original)
+        if result.ok:
+            return
+        if not pending.exists() or pending.read_text().strip() != original:
+            raise GitError(result)
+        if not conflict_paths(path):
+            raise GitError(result)
+        _remember_conflicts(path, original)
+    except (OSError, ValueError, GitError):
+        if pending.exists():
+            git(path, "merge", "--abort")
+        raise
+
+
+def _finish_resolution(path: Path, message: str) -> CommandResult | None:
+    try:
+        if not _resolution_pending(path):
+            return None
+        pending = _git_path(path, "MERGE_HEAD")
+        record = _git_path(path, "banjang-conflicts")
+        original, files = json.loads(record.read_text())
+        remaining = [name for name in files if _markers(path / name) & {b"<", b">"}]
+        if remaining:
+            reason = f"병합 충돌 표시가 남아 있습니다: {', '.join(remaining)}"
+            return CommandResult([], 1, "", reason)
+        if not pending.exists() or pending.read_text().strip() != original:
+            return _failure("병합 대상 커밋이 바뀌었습니다.")
+        if any(
+            not (path / name).is_file() or (path / name).is_symlink() for name in files
+        ):
+            return _failure("충돌 파일을 확인할 수 없습니다.")
+        git(path, "add", "-A")
+        if pending.read_text().strip() != original:
+            return _failure("병합 대상 커밋이 바뀌었습니다.")
+        git(path, "commit", "-m", f"{message} - 원본 변경 병합")
+        record.unlink()
+    except (OSError, ValueError, GitError) as exc:
+        return _failure(f"병합 마무리 실패: {exc}")
+    return None
+
+
 def _merge_locked(
     wt: Worktree, message: str, run_tests: Callable[[], CommandResult]
 ) -> CommandResult:
@@ -136,6 +309,9 @@ def _merge_locked(
         return _failure("원본에서 병합이 진행 중입니다.")
     if conflicts := conflict_paths(wt.path):
         return _failure(f"작업 트리에 해결되지 않은 병합 충돌: {conflicts}")
+
+    if _resolution_pending(wt.path):
+        return _failure("작업 트리에서 병합이 진행 중입니다.")
 
     # 재개 시 테스트가 남긴 파일을 새 작업으로 자동 커밋하지 않습니다.
     marker = _git_path(wt.path, "banjang-test-head")
@@ -149,8 +325,7 @@ def _merge_locked(
             )
         if _dirty(wt.repo):
             return _failure("원본 작업 트리에 변경이 있습니다.")
-        git(wt.path, "add", "-A")
-        git(wt.path, "commit", "-m", message)
+        _commit_changes(wt.path, message)
     commit = git(wt.path, "rev-parse", "HEAD").strip()
     original = git(wt.repo, "rev-parse", "HEAD").strip()
     if git(wt.repo, "branch", "--show-current").strip() != branch:
@@ -165,21 +340,7 @@ def _merge_locked(
         pending = _git_path(wt.path, "MERGE_HEAD")
         if pending.exists():
             return _failure("작업 트리에서 병합이 진행 중입니다.")
-        result = run_command(
-            [
-                "git",
-                "merge",
-                "--no-edit",
-                "--no-overwrite-ignore",
-                "--no-autostash",
-                "--commit",
-                "-m",
-                f"{message} - 원본 변경 병합",
-                original,
-            ],
-            wt.path,
-            env=env,
-        )
+        result = _merge_original(wt.path, message, original)
         if not result.ok:
             if pending.exists() and pending.read_text().strip() == original:
                 try:
@@ -226,19 +387,31 @@ def commit_title(task: str, name: str) -> str:
     return name[:72]
 
 
-def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
+def build_steps(
+    workflow: Workflow,
+    worktree: Worktree,
+    check_running: Callable[[], None] | None = None,
+) -> Steps:
+    message = workflow.title or commit_title(workflow.task, workflow.name)
     agent = workflow.agent
     tests = workflow.tests
     command = shlex.join(tests.command) if tests else ""
     skipped = tests is None or tests.command == ["/usr/bin/true"]
 
-    def execute(args, timeout):
-        return run_command(
+    def execute(args, timeout, merging):
+        options = {}
+        if not merging and check_running:
+            options["check_running"] = check_running
+        result = run_command(
             args,
             worktree.path,
             timeout=timeout,
             env=with_search_path(billing.subscription_env(os.environ)),
+            **options,
         )
+        if not merging:
+            steps.check_running()
+        return result
 
     def changes():
         status = git(
@@ -259,7 +432,7 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
             return None
         if not merging:
             steps.check_running()
-        result = execute(tests.setup, tests.setup_timeout_seconds)
+        result = execute(tests.setup, tests.setup_timeout_seconds, merging)
         if changes() - before:
             return _failure(
                 "준비 명령이 Git 변경을 만들었습니다. .gitignore를 확인해 주세요."
@@ -273,7 +446,7 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
 
     def invoke(prompt, *, read_only=False):
         adapter = codex if agent.kind == "codex" else claude
-        options = {}
+        options = {"check_running": check_running} if check_running else {}
         if not read_only and tests:
             if failed := prepare(before_agent=True):
                 reason = failed.error or tail(f"{failed.stdout}\n{failed.stderr}", 450)
@@ -283,6 +456,23 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
             prompt += f"\n테스트 명령: {command}을 실행해 확인할 수 있습니다"
             if adapter is claude:
                 options["allowed_commands"] = [command]
+        path = worktree.path
+        if (
+            not read_only
+            and (path / ".git").exists()
+            and _git_path(path, "MERGE_HEAD").exists()
+        ):
+            record = _git_path(path, "banjang-conflicts")
+            try:
+                _, files = json.loads(record.read_text())
+            except (OSError, ValueError):
+                return AgentResult(AgentStatus.NOT_RUN, "충돌 기록 확인 실패")
+            names = ", ".join(files)
+            prompt += (
+                f"\n원본의 최신 변경과 합치는 중입니다. 충돌 파일: {names}\n"
+                "충돌 표시를 모두 없애고 양쪽 내용을 살려 합쳐 주세요. "
+                "git 명령은 실행하지 마세요."
+            )
         steps.check_running()
         result = adapter.run_agent(
             prompt,
@@ -293,19 +483,24 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
             billing=workflow.billing,
             **options,
         )
+        steps.check_running()
         steps.cost["cost_usd"] = result.cost_usd
         if workflow.billing is billing.BillingMode.SUBSCRIPTION:
             steps.cost["cost_kind"] = "estimated"
         return result
 
     def run_tests(*, merging=False):
+        if not merging:
+            steps.check_running()
+            if failed := _finish_resolution(worktree.path, message):
+                return failed
         if tests is None:
             return CommandResult([], 0, "", "")
         if failed := prepare(merging=merging):
             return failed
         if not merging:
             steps.check_running()
-        return execute(tests.command, tests.timeout_seconds)
+        return execute(tests.command, tests.timeout_seconds, merging)
 
     def review(task=workflow.task):
         if workflow.review.kind == "none":
@@ -326,7 +521,7 @@ def build_steps(workflow: Workflow, worktree: Worktree) -> Steps:
         review,
         lambda: merge_worktree(
             worktree,
-            workflow.title or commit_title(workflow.task, workflow.name),
+            message,
             lambda: run_tests(merging=True),
         ),
         review_task=review,
@@ -470,6 +665,18 @@ class WorkflowRun:
             if _dirty(self.worktree.path):
                 raise ValueError("테스트가 남긴 파일을 정리한 뒤 다시 요청해 주세요.")
             marker.unlink()
+        last = next(
+            e["payload"] for e in reversed(events) if e["type"] == "state_changed"
+        )
+        pending = _resolution_pending(self.worktree.path)
+        if pending or (
+            last["from"] == "merging"
+            and last["to"] == "awaiting_approval"
+            and last.get("reason", "").startswith("병합 충돌:")
+        ):
+            flow = self.workflow
+            message = flow.title or commit_title(flow.task, flow.name)
+            _start_resolution(self.worktree, message)
         payload = {
             "from": "awaiting_approval",
             "to": "implementing",
@@ -508,9 +715,10 @@ class WorkflowRun:
         action: Literal["resume", "approve", "reject"] = "resume",
         reason: str = "",
         *,
-        check_running: Callable[[], None] = lambda: None,
+        check_running: Callable[[], None] | None = None,
     ) -> RunSnapshot:
-        check_running()
+        if check_running:
+            check_running()
         subscription = self.workflow.billing is billing.BillingMode.SUBSCRIPTION
         if action == "resume" and subscription:
             state = replay(self.store.events(self.run_id)).state
@@ -520,9 +728,10 @@ class WorkflowRun:
             }:
                 check = billing.check_auth(self.workflow.agent.kind, self.worktree.path)
                 record_check(self.store, self.run_id, check)
-        steps = build_steps(self.workflow, self.worktree)
+        steps = build_steps(self.workflow, self.worktree, check_running)
         steps.failure = self.failure
-        steps.check_running = check_running
+        if check_running:
+            steps.check_running = check_running
         engine = Orchestrator(self.store, steps, self.workflow.limits.max_retries)
         if action == "approve":
             snap = engine.approve(self.run_id)
