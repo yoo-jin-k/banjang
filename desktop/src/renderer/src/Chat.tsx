@@ -1,6 +1,7 @@
+import { notifyReply } from './notifications'
 import { descriptions, roles, useNames } from './names'
-import { ResumeButton } from './RunInfo'
-import { Revision, useRevision } from './Revision'
+import { DiscardButton, ResumeButton, StopButton } from './RunInfo'
+import { hasMergeConflict, Revision, useRevision } from './Revision'
 import { revisionSeq, runDetailQuery } from './runDetailQuery'
 import { useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { useIsFetching, useIsMutating, useMutationState, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -266,7 +267,12 @@ function useDispatch(api: Api, chatId: string) {
       if (!current) throw new Error('대화가 삭제되었습니다.')
       return api.chat(requestHistory(current, turns))
     },
-    onError: (error, turns) => patchTurn(chatId, turns.length - 1, { replyError: error.message }),
+    onError: (error, turns) => {
+      const current = conversation(chatId)
+      if (!current) return
+      patchTurn(chatId, turns.length - 1, { replyError: error.message })
+      if (turns.at(-1)?.kind !== 'report') void notifyReply(current, 'failure')
+    },
     onSuccess: ({ reply, tasks, files, context }, turns) => {
       const current = conversation(chatId)
       if (!current || current.messages.length !== turns.length) return
@@ -280,9 +286,10 @@ function useDispatch(api: Api, chatId: string) {
         }],
       }, true)
       // 보고에 대한 추가 제안을 자동 실행하면 답변 요청이 무한히 반복될 수 있습니다.
-      if (cards.length && current.repo && current.auto && turns.at(-1)?.kind !== 'report') {
-        dispatch(index, cards)
-      }
+      if (turns.at(-1)?.kind === 'report') return
+      const autoStart = cards.length > 0 && !!current.repo && current.auto
+      void notifyReply(current, cards.length && !autoStart ? 'proposal' : 'reply')
+      if (autoStart) dispatch(index, cards)
     },
   })
   return { send, dispatch }
@@ -378,6 +385,9 @@ export function Reports({ api, runs }: { api: Api; runs: Run[] }) {
 }
 
 export function MergeAlert({ detail, showPath = false }: { detail: Detail; showPath?: boolean }) {
+  const worker = useNames(state => state.worker)
+  const ending = worker.charCodeAt(worker.length - 1) - 0xac00
+  const subject = ending >= 0 && ending <= 11171 && ending % 28 ? '이' : '가'
   const last = detail.events.findLast((event) => event.type === 'state_changed')?.payload
   if (detail.state === 'awaiting_approval' && last?.revision_failed) {
     return <div role="alert" className="min-w-0 whitespace-pre-wrap break-all text-failure">
@@ -392,12 +402,13 @@ export function MergeAlert({ detail, showPath = false }: { detail: Detail; showP
     <div role="alert" className="text-failure break-all">
       <p>병합하지 못했습니다. 작업 결과는 보존했습니다.</p>
       <p>{String(last.reason ?? '')}</p>
+      {hasMergeConflict(detail) && <p>원본의 같은 부분이 그 사이에 바뀌었어요. 고칠 점 말하기를 누르면 {worker}{subject} 양쪽 내용을 합쳐요.</p>}
       {typeof path === 'string' && <p>작업 트리 <code>{path}</code></p>}
     </div>
   )
 }
 
-export function NextTaskNotice({ api, id }: { api: Api; id: string }) {
+export function NextTaskNotice({ api, id, discard = false }: { api: Api; id: string; discard?: boolean }) {
   const cards = useChat((state) => state.conversations
     .flatMap((chat) => chat.messages)
     .find((turn) => turn.cards.some((card) => card.runId === id))?.cards)
@@ -410,7 +421,8 @@ export function NextTaskNotice({ api, id }: { api: Api; id: string }) {
   const next = cards.some((card) =>
     card.runId && !byId.get(card.runId)?.finished_at &&
     card.depends_on?.includes(parent.id) &&
-    card.depends_on.every((name) => name === parent.id || merged.has(name)))
+    (discard || card.depends_on.every((name) => name === parent.id || merged.has(name))))
+  if (discard) return next ? <p className="mt-2 text-sm">이 작업을 기다리던 다음 작업도 시작하지 않아요.</p> : null
   return next ? <span>병합하면 다음 작업이 시작됩니다.</span> : null
 }
 
@@ -429,23 +441,29 @@ function Decision({ api, id, view, inline = false, reported }: {
       cache.invalidateQueries({ queryKey: ['runs'] }),
     ]),
   })
-  if (detail.data?.run.stopped) return inline ? <>
-    <p role="status" className="w-full text-sm text-stopped break-words">
-      작업이 멈췄어요. 이어서 하면 멈춘 단계부터 다시 시작해요.
-    </p>
-    <ResumeButton api={api} id={id} />
-    <Button variant="outline" onClick={() => view(id)}>보기</Button>
-  </> : null
-  if (reported) return null
   const state = detail.data?.state ?? action.data?.state
   const merging = state === 'merging' || (action.isPending && action.variables === 'approve')
   const progress = state === 'implementing' ? '작업 중…' : state === 'testing' ? '테스트 중…'
     : state === 'reviewing' ? '검토 중…' : null
-  if (inline && state !== 'awaiting_approval' && !merging)
-    return <>
-      {progress && <span role="status">{progress}</span>}
+  const stopped = detail.data?.run.stopped
+  if (stopped && !inline) return null
+  if (reported && !stopped && !progress) return null
+  if (inline && (stopped || (state !== 'awaiting_approval' && !merging)))
+    return <div className="flex w-full flex-wrap items-center gap-2">
       <Button variant="outline" onClick={() => view(id)}>보기</Button>
-    </>
+      {stopped ? <>
+        <ResumeButton api={api} id={id} />
+        {state !== 'merging' && <DiscardButton key={id} api={api} id={id}>
+          <NextTaskNotice api={api} id={id} discard />
+        </DiscardButton>}
+        <p role="status" className="w-full text-sm text-stopped break-words">
+          작업이 멈췄어요. 이어서 하면 멈춘 단계부터 다시 시작해요.
+        </p>
+      </> : <>
+        {detail.data && <StopButton api={api} id={id} detail={detail.data} />}
+        {progress && !reported && <span role="status">{progress}</span>}
+      </>}
+    </div>
   return (
     <div className="flex flex-wrap items-center gap-2 text-xs">
       {!inline && <><code className="break-all">{id}</code><span>{!merging && state && outcomes[state]}</span></>}
@@ -457,7 +475,7 @@ function Decision({ api, id, view, inline = false, reported }: {
           <NextTaskNotice api={api} id={id} />
           {!action.isPending && detail.data && <MergeAlert detail={detail.data} />}
           <Button size="sm" disabled={action.isPending || revision.blocked} onClick={() => action.mutate('approve')}>승인</Button>
-          <Revision api={api} id={id} disabled={action.isPending} control={revision} />
+          <Revision detail={detail.data} api={api} id={id} disabled={action.isPending} control={revision} />
           <Button size="sm" variant="outline" disabled={action.isPending || revision.blocked} onClick={() => action.mutate('reject')}>거절</Button>
         </>
       )}

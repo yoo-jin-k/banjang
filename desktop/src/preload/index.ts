@@ -1,6 +1,17 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { Bridge } from '../shared'
 contextBridge.exposeInMainWorld('banjang', {
+  notify: (notice) => ipcRenderer.invoke('task:notify', notice),
+  onOpenChat: (open) => {
+    const listener = (_event: unknown, id: string) => open(id)
+    ipcRenderer.on('chat:open-conversation', listener)
+    return () => { ipcRenderer.removeListener('chat:open-conversation', listener) }
+  },
+  onOpenRun: (open) => {
+    const listener = (_event: unknown, id: string) => open(id)
+    ipcRenderer.on('task:open', listener)
+    return () => { ipcRenderer.removeListener('task:open', listener) }
+  },
   setTheme: (theme) => ipcRenderer.invoke('theme:set', theme),
   openFile: (id, path) => ipcRenderer.invoke('chat:open', id, path),
   revealFile: (id, path) => ipcRenderer.invoke('chat:reveal', id, path),

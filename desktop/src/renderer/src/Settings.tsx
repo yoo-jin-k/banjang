@@ -1,3 +1,4 @@
+import { chooseNotifications, useNotifications } from './notifications'
 import { defaults, descriptions as roleHelp, roles, saveNames, useNames } from './names'
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -135,6 +136,22 @@ function RoleNames() {
   )
 }
 
+function TaskNotifications() {
+  const enabled = useNotifications()
+  return (
+    <section className="card p-4">
+      <label className="inline-flex gap-2 cursor-pointer">
+        <input type="checkbox" checked={enabled} aria-describedby="notification-help"
+          onChange={event => chooseNotifications(event.target.checked)} />
+        알림
+      </label>
+      <p id="notification-help" className="mt-1 text-xs text-muted">
+        다른 창을 보고 있을 때 답변과 확인할 작업, 끝난 작업을 알려 드려요.
+      </p>
+    </section>
+  )
+}
+
 export function Settings({ api, tab, select }: { api: Api; tab: Tab | null; select: (tab: Tab) => void }) {
   const theme = useTheme()
   const menu = useRef<HTMLDivElement>(null)
@@ -171,6 +188,7 @@ export function Settings({ api, tab, select }: { api: Api; tab: Tab | null; sele
                   </label>
                 ))}
               </fieldset>
+              <TaskNotifications />
               <RoleNames />
             </> :
             <>

@@ -3,14 +3,20 @@ import { useIsMutating, useMutation, useQueryClient } from '@tanstack/react-quer
 import type { Api, Detail } from './api'
 import { Button } from './components/ui/button'
 
+export function hasMergeConflict(detail?: Detail) {
+  const last = detail?.events.findLast(event => event.type === 'state_changed')?.payload
+  return detail?.state === 'awaiting_approval' && last?.from === 'merging' &&
+    last.to === 'awaiting_approval' && String(last.reason).startsWith('병합 충돌:')
+}
+
 export function useRevision(id: string) {
   const [editing, setEditing] = useState(false)
   const pending = useIsMutating({ mutationKey: ['revise', id] }) > 0
   return { editing, setEditing, blocked: editing || pending }
 }
 
-export function Revision({ api, id, disabled, control }: {
-  api: Api; id: string; disabled: boolean; control: ReturnType<typeof useRevision>
+export function Revision({ api, id, detail, disabled, control }: {
+  api: Api; id: string; detail: Detail | undefined; disabled: boolean; control: ReturnType<typeof useRevision>
 }) {
   const cache = useQueryClient()
   const trigger = useRef<HTMLButtonElement>(null)
@@ -53,7 +59,7 @@ export function Revision({ api, id, disabled, control }: {
     <Button ref={trigger} size="sm" variant="outline" disabled={disabled || (control.blocked && !control.editing)}
       onClick={() => {
         request.reset()
-        setFeedback('')
+        setFeedback(hasMergeConflict(detail) ? '원본에서 바뀐 내용과 이 작업을 모두 살려서 합쳐 줘.' : '')
         control.setEditing(true)
       }}>고칠 점 말하기</Button>
     {control.editing && <dialog ref={modal} className="m-auto w-96 max-w-[92vw] rounded-xl border bg-panel p-4 text-sm text-ink"

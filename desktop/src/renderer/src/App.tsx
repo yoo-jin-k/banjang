@@ -1,8 +1,9 @@
+import { createNotifier, taskName } from './notifications'
 import { useNames } from './names'
 import { Revision, useRevision } from './Revision'
 import { revisionSeq, runDetailQuery } from './runDetailQuery'
 import { UsageButton } from './UsageButton'
-import { useRef, useEffect, useState, lazy, Suspense } from 'react'
+import { useRef, useEffect, useEffectEvent, useState, lazy, Suspense } from 'react'
 import { useQueries, useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Settings as Gear,
@@ -45,7 +46,7 @@ import { AgentDialog, warnings, useAgentStatus } from './AgentDialog'
 import { activeConversation, useChat } from './chatStore'
 import { Chat, type DraftInput, MergeAlert, NextTaskNotice, Reports } from './Chat'
 
-import { Badge, ResumeButton, labels, date, useNow, workflowAgent } from './RunInfo'
+import { Badge, DiscardButton, ResumeButton, StopButton, labels, date, useNow, workflowAgent } from './RunInfo'
 import { Settings } from './Settings'
 import { Projects } from './Projects'
 import { useBrowser, Preview } from './WorkspaceFiles'
@@ -311,7 +312,7 @@ function Decisions({
               <GitMerge />
               승인
             </Button>
-            <Revision api={api} id={id} disabled={command.isPending || open} control={revision} />
+            <Revision detail={detail} api={api} id={id} disabled={command.isPending || open} control={revision} />
             <Button
               ref={trigger}
               variant="destructive"
@@ -376,7 +377,13 @@ function Decisions({
               </dialog>
             )}
           </>
-        ) : detail.run.stopped && <ResumeButton api={api} id={id} />}
+        ) : detail.run.stopped ? <>
+            <ResumeButton api={api} id={id} />
+            {detail.state !== 'merging' && <DiscardButton key={id} api={api} id={id}>
+              <NextTaskNotice api={api} id={id} discard />
+            </DiscardButton>}
+          </>
+          : <StopButton api={api} id={id} detail={detail} />}
       </div>
       {command.isPending && (
         <p role="status" className="text-muted text-right">
@@ -558,6 +565,50 @@ export function Workspace({ api }: { api: Api }) {
     if (window.innerWidth < 1200) setPanel(false)
     setScreen('실행')
   }
+  const openChat = useEffectEvent((id: string) => {
+    if (!useChat.getState().conversations.some(chat => chat.id === id)) return
+    useChat.setState({ activeId: id })
+    setScreen('대화')
+  })
+  const openRun = useEffectEvent((id: string) => view(id))
+  const latestList = useEffectEvent(() => api.list())
+  useEffect(() => {
+    type Target = { kind: 'run' | 'chat'; id: string }
+    let pending: Target | undefined
+    let request = 0
+    const observer = new MutationObserver(checkDialog)
+    function checkDialog() {
+      if (!pending || document.querySelector('dialog[open]')) return
+      observer.disconnect()
+      const target = pending
+      pending = undefined
+      if (target.kind === 'chat') return openChat(target.id)
+      const { id } = target
+      const version = ++request
+      void latestList().then(rows => {
+        if (version !== request || !rows.some(row => row.id === id)) return
+        if (document.querySelector('dialog[open]')) defer(target)
+        else openRun(id)
+      }).catch(() => {
+        // 목록을 확인할 수 없을 때는 현재 화면을 보존합니다.
+      })
+    }
+    function defer(target: Target) {
+      request++
+      pending = target
+      // 확인 창이 닫히거나 화면에서 제거될 때까지 입력 내용을 보존합니다.
+      observer.observe(document.body, { subtree: true, childList: true, attributeFilter: ['open'] })
+      checkDialog()
+    }
+    const unsubscribe = window.banjang?.onOpenRun?.(id => defer({ kind: 'run', id }))
+    const unsubscribeChat = window.banjang?.onOpenChat?.(id => defer({ kind: 'chat', id }))
+    return () => {
+      request++
+      observer.disconnect()
+      unsubscribe?.()
+      unsubscribeChat?.()
+    }
+  }, [])
   const runs = list.data ?? []
   const byId = new Map(runs.map((run) => [run.id, run]))
   const available = width - 48 - (collapsed ? 0 : 268)
@@ -808,6 +859,7 @@ function StatusBar({ api, open }: { api?: Api; open?: () => void }) {
   )
 }
 export default function App() {
+  const [notify] = useState(createNotifier)
   const { connection, error } = useUI()
   const cache = useQueryClient()
   useEffect(() => {
@@ -828,14 +880,28 @@ export default function App() {
         void cache.invalidateQueries({ queryKey: ['detail'] })
       }
     }
-    return subscribe(connection, null, 0, refresh, (online) => {
+    const api = createApi(connection)
+    async function name(id: string) {
+      for (const chat of useChat.getState().conversations) {
+        for (const turn of chat.messages) {
+          const card = turn.cards.find(item => item.runId === id)
+          if (card) return taskName(card.title, card.task)
+        }
+      }
+      const run = cache.getQueryData<Run[]>(['runs'])?.find(item => item.id === id)
+      return taskName(null, run?.task ?? (await api.detail(id)).run.task)
+    }
+    return subscribe(connection, null, 0, (id, event) => {
+      refresh(id)
+      void notify(id, event, () => name(id), notice => window.banjang.notify(notice))
+    }, (online) => {
       useUI.setState({ online })
       if (online) {
         refresh()
         void cache.invalidateQueries({ queryKey: ['status'] })
       }
     })
-  }, [connection, cache])
+  }, [connection, cache, notify])
   if (error)
     return (
       <>

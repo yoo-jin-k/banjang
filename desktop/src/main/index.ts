@@ -13,7 +13,9 @@ import {
 import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { open, writeFile } from 'node:fs/promises'
+import { engineDirectory } from './engineDirectory'
 import { inlineSvgLimit } from '../shared'
+import { showTaskNotice } from './notifications'
 import { launchEngine, databasePath, chatFilePath } from './engine'
 
 protocol.registerSchemesAsPrivileged([
@@ -39,9 +41,30 @@ app.on('before-quit', (event) => {
 app.on('window-all-closed', () => app.quit())
 process.on('SIGTERM', () => app.quit())
 process.on('SIGINT', () => app.quit())
-app
+const primary = !app.isPackaged || app.requestSingleInstanceLock()
+if (!primary) app.quit()
+if (app.isPackaged && primary) {
+  const activate = () => {
+    const win = BrowserWindow.getAllWindows()[0]
+    if (!win || quitting) return
+    if (win.isMinimized()) win.restore()
+    win.show()
+    win.focus()
+  }
+  app.on('second-instance', activate)
+  app.on('activate', activate)
+}
+if (primary) void app
   .whenReady()
   .then(async () => {
+    let cwd: string
+    try {
+      cwd = engineDirectory(app.isPackaged, process.resourcesPath, process.env.BANJANG_ENGINE_DIR)
+    } catch {
+      dialog.showErrorBox('반장', '엔진 폴더를 찾을 수 없습니다. 앱을 다시 설치해 주세요.')
+      app.quit()
+      return
+    }
     const root = resolve(__dirname, '../renderer')
     protocol.handle('app', (request) => {
       const url = new URL(request.url)
@@ -79,9 +102,12 @@ app
       )
         throw new Error('허용되지 않은 화면입니다.')
     }
-    const cwd = process.env.BANJANG_ENGINE_DIR || resolve(__dirname, '../../../engine')
     const db = databasePath(cwd, process.env.BANJANG_DB_PATH)
     const start = () => launchEngine(cwd, db)
+    ipcMain.handle('task:notify', (e, notice: unknown) => {
+      verify(e)
+      if (!quitting) showTaskNotice(win, notice)
+    })
     ipcMain.handle('theme:set', (e, theme: unknown) => {
       verify(e)
       if (theme !== 'light' && theme !== 'dark') throw new Error('화면 모드를 확인해 주세요.')

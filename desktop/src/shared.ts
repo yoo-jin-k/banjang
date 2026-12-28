@@ -5,7 +5,12 @@ export interface Connection {
   token: string
 }
 export type Theme = 'light' | 'dark'
+export type TaskNotice = { run_id: string; title: string; body: string }
+export type ChatNotice = { chat_id: string; title: string; body: string }
 export interface Bridge {
+  notify: (notice: TaskNotice | ChatNotice) => Promise<void>
+  onOpenChat: (open: (id: string) => void) => () => void
+  onOpenRun: (open: (id: string) => void) => () => void
   setTheme: (theme: Theme) => Promise<void>
   openFile: (chatId: string, path: string) => Promise<void>
   revealFile: (chatId: string, path: string) => Promise<void>

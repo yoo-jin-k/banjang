@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
-import { useIsMutating, useMutation, useQueryClient } from '@tanstack/react-query'
-import { RotateCw } from 'lucide-react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useIsMutating, useMutation, useMutationState, useQueryClient } from '@tanstack/react-query'
+import { Pause, RotateCw } from 'lucide-react'
 import { Button } from './components/ui/button'
 import type { AgentChoice, Api, Detail, Run } from './api'
 
@@ -25,10 +25,102 @@ export const date = (value: string) =>
     minute: '2-digit',
     hour12: false,
   })
+export function StopButton({ api, id, detail }: { api: Api; id: string; detail: Detail }) {
+  const cache = useQueryClient()
+  const resumed = detail.events.findLast(event =>
+    event.type === 'run_resumed' || (event.type === 'state_changed' && event.payload.from === 'awaiting_approval'),
+  )
+  const mutationKey = ['stop', id, resumed?.seq ?? 0]
+  const latest = useMutationState({
+    filters: { mutationKey },
+    select: mutation => mutation.state,
+  }).at(-1)
+  const pending = useIsMutating({ mutationKey: ['stop', id] }) > 0
+  const stop = useMutation({
+    mutationKey,
+    mutationFn: () => api.action(id, 'stop'),
+    onSettled: () => Promise.all([
+      cache.invalidateQueries({ queryKey: ['detail', id] }),
+      cache.invalidateQueries({ queryKey: ['runs'] }),
+    ]),
+  })
+  if (detail.run.stopped || !['implementing', 'testing', 'reviewing'].includes(detail.state)) return null
+  return <>
+    <Button variant="outline" disabled={pending} aria-busy={pending} onClick={() => {
+      if (!cache.isMutating({ mutationKey: ['stop', id] })) stop.mutate()
+    }}>
+      <Pause />
+      {pending ? '멈추는 중…' : '작업 멈추기'}
+    </Button>
+    {!pending && latest?.error && <span className="w-full break-all text-failure text-xs" role="alert">
+      {latest.error.message}
+    </span>}
+  </>
+}
+
+export function DiscardButton({ api, id, children }: { api: Api; id: string; children: ReactNode }) {
+  const cache = useQueryClient()
+  const trigger = useRef<HTMLButtonElement>(null)
+  const modal = useRef<HTMLDialogElement>(null)
+  const [open, setOpen] = useState(false)
+  const mutationKey = ['discard', id]
+  const pending = useIsMutating({ mutationKey }) > 0
+  const resuming = useIsMutating({ mutationKey: ['resume', id] }) > 0
+  const discard = useMutation({
+    mutationKey,
+    mutationFn: () => api.action(id, 'discard'),
+    onSettled: () => Promise.all([
+      cache.invalidateQueries({ queryKey: ['detail'] }),
+      cache.invalidateQueries({ queryKey: ['runs'] }),
+      cache.invalidateQueries({ queryKey: ['diff', id] }),
+    ]),
+  })
+  useEffect(() => {
+    if (open) {
+      modal.current?.showModal()
+      modal.current?.querySelector('button')?.focus()
+    }
+  }, [open])
+  function close() {
+    modal.current?.close?.()
+    setOpen(false)
+    trigger.current?.focus()
+  }
+  return <>
+    <Button ref={trigger} variant="outline" aria-haspopup="dialog" aria-busy={pending}
+      disabled={pending || resuming} onClick={() => setOpen(true)}>
+      {pending ? '버리는 중…' : '버리기'}
+    </Button>
+    {open && <dialog ref={modal} aria-label="작업 버리기"
+      className="m-auto w-80 rounded-xl border bg-panel text-ink p-4"
+      onCancel={close} onKeyDown={event => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          close()
+        }
+      }}>
+      <h2 className="font-semibold">작업 버리기</h2>
+      <p className="mt-2 text-sm">지금까지 바꾼 내용이 모두 지워지고 되돌릴 수 없어요. 원본 폴더는 그대로예요.</p>
+      {children}
+      <div className="mt-4 flex justify-end gap-2">
+        <Button variant="outline" onClick={close}>취소</Button>
+        <Button variant="destructive" disabled={pending || resuming} onClick={() => {
+          close()
+          if (!cache.isMutating({ mutationKey }) && !cache.isMutating({ mutationKey: ['resume', id] })) discard.mutate()
+        }}>버리기</Button>
+      </div>
+    </dialog>}
+    {discard.error && <span className="w-full break-all text-failure text-xs" role="alert">
+      {discard.error.message}
+    </span>}
+  </>
+}
+
 export function ResumeButton({ api, id }: { api: Api; id: string }) {
   const cache = useQueryClient()
   const mutationKey = ['resume', id]
   const pending = useIsMutating({ mutationKey }) > 0
+  const discarding = useIsMutating({ mutationKey: ['discard', id] }) > 0
   const resume = useMutation({
     mutationKey,
     mutationFn: () => api.action(id, 'resume'),
@@ -38,8 +130,8 @@ export function ResumeButton({ api, id }: { api: Api; id: string }) {
     ]),
   })
   return <>
-    <Button variant="outline" disabled={pending} onClick={() => {
-      if (!cache.isMutating({ mutationKey })) resume.mutate()
+    <Button variant="outline" disabled={pending || discarding} onClick={() => {
+      if (!cache.isMutating({ mutationKey }) && !cache.isMutating({ mutationKey: ['discard', id] })) resume.mutate()
     }}>
       <RotateCw />
       이어서 하기

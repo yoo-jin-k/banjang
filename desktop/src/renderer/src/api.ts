@@ -77,13 +77,13 @@ type Status = {
   billing_mode: 'subscription' | 'api_key'
   agents: { agent: string; method: AuthMethod; detail: string; path?: string | null }[]
 }
-export type Action = 'approve' | 'reject' | 'resume'
+export type Action = 'approve' | 'reject' | 'resume' | 'stop' | 'discard'
 type Result = { id: string; state: State }
 
 export function createApi({ port, token }: Connection) {
-  async function request<T>(path: string, body?: object): Promise<T> {
+  async function request<T>(path: string, body?: object | null): Promise<T> {
     const response = await fetch('http://127.0.0.1:' + port + '/api' + path, {
-      method: body ? 'POST' : 'GET',
+      method: body === undefined ? 'GET' : 'POST',
       redirect: 'error',
       headers: {
         Authorization: 'Bearer ' + token,
@@ -126,7 +126,7 @@ export function createApi({ port, token }: Connection) {
     start: (path: string, agent?: AgentChoice, task?: string, repo?: string, title?: string | null, branch?: string | null) =>
       request<Result>('/runs', { workflow_path: path || undefined, agent, task, repo, title, branch }),
     action: (id: string, action: Action, reason?: string) =>
-      request<Result>(route(id) + '/' + action, action === 'reject' ? { reason } : {}),
+      request<Result>(route(id) + '/' + action, action === 'reject' ? { reason } : action === 'discard' ? null : {}),
   }
 }
 export type Api = ReturnType<typeof createApi>
@@ -135,7 +135,7 @@ export function subscribe(
   connection: Connection,
   id: string | null,
   initial: number,
-  onEvent: (id: string) => void,
+  onEvent: (id: string, event: RunEvent) => void,
   onStatus: (online: boolean) => void,
 ) {
   let last = initial,
@@ -161,7 +161,7 @@ export function subscribe(
       )
         return
       last = message.event.seq
-      onEvent(message.run_id)
+      onEvent(message.run_id, message.event)
     }
     socket.onclose = () => {
       if (closed) return

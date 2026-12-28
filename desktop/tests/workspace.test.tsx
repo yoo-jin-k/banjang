@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
-import { within, fireEvent, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, within, fireEvent, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClientProvider, QueryClient } from '@tanstack/react-query'
 import { afterEach, test, vi, expect } from 'vitest'
 import { defaults, readNames, saveNames, useNames } from '../src/renderer/src/names'
+import { chooseNotifications } from '../src/renderer/src/notifications'
 import { restoreTheme } from '../src/renderer/src/theme'
 import { Workspace } from '../src/renderer/src/App'
 import { changeInterval } from '../src/renderer/src/WorkspaceFiles'
@@ -224,6 +225,7 @@ test('선택한 순서표를 전송하고 미완료 실행을 재개한다', asy
     ),
   )
   const resume = await screen.findByRole('button', { name: '이어서 하기' })
+  expect(screen.getByRole('button', { name: '버리기' })).toBeEnabled()
   expect(screen.getByRole('main').querySelector('header .badge')).toHaveTextContent('멈춤')
   const steps = screen.getByRole('list', { name: '실행 단계' })
   expect(steps.querySelector('[data-phase=active]')).toBeNull()
@@ -385,6 +387,7 @@ function openChat(
     value: {
       chooseWorkflow: async () => '/plans/test.yaml',
       chooseFolder: async () => '/work/sample',
+      notify: vi.fn().mockResolvedValue(undefined),
     },
   })
   return setup(
@@ -422,6 +425,10 @@ test('일반 대화에서 폴더를 고르면 다음 요청부터 기존 대화�
   await user.click(send)
   await screen.findByText('답변입니다')
   expect(sent.mock.calls[0][1]).not.toHaveProperty('repo')
+  expect(window.banjang.notify).toHaveBeenCalledOnce()
+  expect(window.banjang.notify).toHaveBeenCalledWith({
+    chat_id: currentChat().id, title: '답변이 왔어요', body: '질문',
+  })
   await user.click(screen.getByRole('button', { name: '폴더 고르기 (선택)' }))
   await chatArea().findByTitle('/work/sample')
   await user.type(input, '계획{Enter}')
@@ -464,6 +471,10 @@ test('폴더만으로 대화하고 순서표를 골라 편집한 카드를 실�
   await user.click(screen.getByRole('button', { name: '물어보고 시작' }))
   await user.type(input, '{Enter}')
   expect(await screen.findByText('제안입니다')).toBeVisible()
+  expect(window.banjang.notify).toHaveBeenCalledOnce()
+  expect(window.banjang.notify).toHaveBeenCalledWith({
+    chat_id: currentChat().id, title: '맡길 작업을 확인해 주세요', body: '계획',
+  })
   expect(screen.getByText('내용을 확인하고 시작해 주세요.')).toBeVisible()
   const agent = { kind: 'claude', model: 'sonnet' }
   expect(sent).toHaveBeenCalledWith('/api/chat', {
@@ -510,6 +521,10 @@ test('대화 오류 후 같은 메시지를 다시 보내고 새 대화에서도
   await chatArea().findByTitle('/work/sample')
   await user.type(screen.getByLabelText('메시지'), '요청{Enter}')
   expect(await screen.findByRole('alert')).toHaveTextContent('응답 실패')
+  expect(window.banjang.notify).toHaveBeenCalledOnce()
+  expect(window.banjang.notify).toHaveBeenCalledWith({
+    chat_id: currentChat().id, title: '답변을 받지 못했어요', body: '요청 / 다시 시도를 눌러 주세요.',
+  })
   await user.click(screen.getByText('다시 시도'))
   expect(await screen.findByText('성공')).toBeVisible()
   expect(sent.mock.calls[0]).toEqual(sent.mock.calls[1])
@@ -659,11 +674,13 @@ test('멈춘 카드를 키보드로 재개하고 응답 전 진행 표시를 복
   resume.focus()
   await user.keyboard('{Enter}{Enter}')
   await waitFor(() => expect(resume).toBeDisabled())
+  expect(card.getByRole('button', { name: '버리기' })).toBeDisabled()
   expect(sent).toHaveBeenCalledTimes(1)
   expect(sent).toHaveBeenCalledWith('POST', '{}')
   stopped = false
   await card.findByText('작업 중…', {}, { timeout: 3500 })
   expect(card.queryByText('이어서 하기')).toBeNull()
+  expect(card.queryByText('버리기')).toBeNull()
   expect(panel.getByText('구현 중')).toBeVisible()
   expect(list.getByText('진행 중')).toBeVisible()
   await user.click(card.getByRole('button', { name: '보기' }))
@@ -689,6 +706,7 @@ test('병합 재개 응답과 새 이벤트가 없어도 상세 조회로 카드
   const card = within(await screen.findByRole('article', { name: 'one' }))
   const resume = await card.findByRole('button', { name: '이어서 하기' })
   expect(card.getByText('멈춤')).toBeVisible()
+  expect(card.queryByText('버리기')).toBeNull()
   await user.click(resume)
   await waitFor(() => expect(resume).toBeDisabled())
   expect(await card.findByText('병합 전 테스트 및 병합 중…', {}, { timeout: 3500 })).toBeVisible()
@@ -1113,9 +1131,15 @@ test('작업 제목을 카드에 표시하고 자동 맡기기와 대화 복원�
     return Response.json({ runs: [{ id: task.id, run_id: run.id }] })
   }
   const user = openChat(reply)
+  vi.mocked(window.banjang.notify).mockRejectedValueOnce(new Error('전송 실패'))
   await user.click(screen.getByRole('button', { name: '바로 시작' }))
   await user.type(screen.getByLabelText('메시지'), '요청{Enter}')
   await screen.findByText('시작됨')
+  expect(window.banjang.notify).toHaveBeenCalledOnce()
+  expect(window.banjang.notify).toHaveBeenCalledWith({
+    chat_id: currentChat().id, title: '답변이 왔어요', body: '요청',
+  })
+  expect(currentChat().messages[1].text).toBe('계획')
   expect(screen.getByRole('heading', { name: task.title })).toBeVisible()
   expect(plans).toHaveBeenCalledWith({
     repo: '/work/sample',
@@ -1160,6 +1184,8 @@ test('자동 맡기기 실패 후 다시 맡기고 복원해도 중복 실행하
 })
 
 test('모든 승인 대기를 한 번 보고하고 초안을 유지하며 요약 재시도와 승인 및 거절을 처리한다', async () => {
+  const notify = vi.fn()
+  vi.stubGlobal('banjang', { notify })
   updateConversation(currentChat().id, { repo: '/work/sample', path: '/test.yaml' })
   const calls = vi.fn()
   const decisions = vi.fn()
@@ -1217,12 +1243,19 @@ test('모든 승인 대기를 한 번 보고하고 초안을 유지하며 요약
   await user.click(screen.getByText('다시 시도'))
   await screen.findByText('요약 완료')
   expect(input).toHaveValue('다음 질문')
+  expect(notify).toHaveBeenCalledOnce()
   expect(calls.mock.calls[2]).toEqual(calls.mock.calls[1])
   expect(screen.getAllByText('변경 보기')).toHaveLength(2)
   await user.click(screen.getAllByRole('button', { name: '승인' })[0])
   const alert = await screen.findByRole('alert')
   expect(alert).toHaveTextContent('병합하지 못했습니다. 작업 결과는 보존했습니다.')
   expect(alert).toHaveTextContent('병합 충돌: a')
+  expect(alert).toHaveTextContent('고칠 점 말하기를 누르면 일꾼이 양쪽 내용을 합쳐요.')
+  await user.click(screen.getAllByText('고칠 점 말하기')[0])
+  expect(screen.getByLabelText('어떤 점을 고칠까요?')).toHaveValue(
+    '원본에서 바뀐 내용과 이 작업을 모두 살려서 합쳐 줘.',
+  )
+  await user.keyboard('{Escape}')
   await user.click(screen.getAllByRole('button', { name: '승인' })[0])
   await waitFor(() => expect(screen.getAllByRole('button', { name: '거절' })).toHaveLength(1))
   expect(screen.queryByRole('alert')).toBeNull()
@@ -1315,6 +1348,7 @@ test('압축 요약과 사용량을 복원하고 초기화 이후에는 새 메�
   await user.click(chip)
   await user.click(screen.getByText('압축하기'))
   await user.click(await screen.findByText('여기까지 압축됨'))
+  expect(window.banjang.notify).toHaveBeenCalledOnce()
   expect(screen.getByText('이전 결정')).toBeVisible()
   expect(sent.mock.calls[1][1].at(-1).role).toBe('user')
   cleanup()
@@ -2814,4 +2848,285 @@ test('같은 묶음에서 동시에 끝난 의견은 작업마다 한 번씩 보
   for (const card of cards)
     expect(reports.filter(text => text.includes('(' + card.id + ')'))).toHaveLength(1)
   expect(screen.getAllByRole('button', { name: '고칠 점 말하기' })).toHaveLength(2)
+})
+
+test.each(['implementing', 'testing', 'reviewing'])('카드와 상세에서 %s 작업을 한 번만 멈춘다', async state => {
+  seedCards()
+  const sent = vi.fn()
+  let stopped = false
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const user = setup(async (path, init) => {
+    if (path === '/api/runs/old/stop') {
+      sent(init.method, init.body)
+      return pending
+    }
+    const old = { ...run, id: 'old', repo: '/work/sample', stopped }
+    if (path === '/api/runs') return Response.json([old])
+    return Response.json({ run: old, state, attempt: 1, events: [] })
+  }, 'subscription', true)
+  const card = within(await screen.findByRole('article', { name: 'one' }))
+  const stop = await card.findByRole('button', { name: '작업 멈추기' })
+  stop.focus()
+  await user.keyboard('{Enter}{Enter}')
+  expect(await card.findByRole('button', { name: '멈추는 중…' })).toBeDisabled()
+  await user.click(card.getByRole('button', { name: '보기' }))
+  await screen.findByRole('list', { name: '실행 단계' })
+  const header = within(screen.getByRole('main').querySelector('header')!)
+  expect(await header.findByRole('button', { name: '멈추는 중…' })).toBeDisabled()
+  expect(sent).toHaveBeenCalledTimes(1)
+  expect(sent).toHaveBeenCalledWith('POST', '{}')
+  stopped = true
+  finish(Response.json({ id: 'old', state }))
+  expect(await header.findByRole('button', { name: '이어서 하기' })).toBeEnabled()
+  expect(header.getByText('멈춤')).toBeVisible()
+  expect(header.queryByText('작업 멈추기')).toBeNull()
+})
+
+test('멈추기 오류 후 다시 요청하고 승인 대기로 바뀌면 오류를 숨긴다', async () => {
+  seedCards()
+  let count = 0
+  let state = 'implementing'
+  const user = setup(async path => {
+    if (path.endsWith('/stop')) {
+      if (++count === 2) state = 'awaiting_approval'
+      return Response.json({ error: { message: '멈추기 실패' } }, { status: 409 })
+    }
+    const old = { ...run, id: 'old', repo: '/work/sample' }
+    if (path === '/api/runs') return Response.json([old])
+    return Response.json({ run: old, state, attempt: 1, events: [] })
+  }, 'subscription', true)
+  const card = within(await screen.findByRole('article', { name: 'one' }))
+  await user.click(await card.findByRole('button', { name: '작업 멈추기' }))
+  expect(await card.findByRole('alert')).toHaveTextContent('멈추기 실패')
+  await user.click(card.getByRole('button', { name: '작업 멈추기' }))
+  expect(await card.findByRole('button', { name: '승인' })).toBeVisible()
+  expect(count).toBe(2)
+  expect(card.queryByRole('alert')).toBeNull()
+  expect(card.queryByText('작업 멈추기')).toBeNull()
+})
+
+test.each(['created', 'merging', 'awaiting_approval', 'succeeded'])('%s 카드에서는 멈추기를 숨긴다', async state => {
+  seedCards()
+  setup(async path => {
+    const old = { ...run, id: 'old', repo: '/work/sample' }
+    if (path === '/api/runs') return Response.json([old])
+    return Response.json({ run: old, state, attempt: 1, events: [] })
+  }, 'subscription', true)
+  const card = within(await screen.findByRole('article', { name: 'one' }))
+  await card.findByRole('button', { name: ['merging', 'awaiting_approval'].includes(state) ? '변경 보기' : '보기' })
+  expect(card.queryByRole('button', { name: '작업 멈추기' })).toBeNull()
+})
+
+test('멈춘 작업 버리기를 취소하거나 확인하고 정리 실패 후 다시 시도한다', async () => {
+  seedCards()
+  const sent = vi.fn()
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  let rejected = false
+  const user = setup(async (path, init) => {
+    if (path === '/api/runs/old/discard') {
+      sent(init.method, init.body)
+      if (sent.mock.calls.length === 1) return pending
+      rejected = true
+      return Response.json({ id: 'old', state: 'rejected' })
+    }
+    const old = { ...run, id: 'old', repo: '/work/sample', stopped: !rejected,
+      status: rejected ? 'rejected' : 'running', finished_at: rejected ? run.created_at : null }
+    if (path === '/api/runs') return Response.json([old])
+    return Response.json({ run: old, state: rejected ? 'rejected' : 'testing', attempt: 1, events: [] })
+  }, 'subscription', true)
+  const card = within(await screen.findByRole('article', { name: 'one' }))
+  const trigger = await card.findByRole('button', { name: '버리기' })
+  const dialog = () => within(screen.getByRole('dialog', { name: '작업 버리기' }))
+  await user.click(trigger)
+  const cancel = dialog().getByRole('button', { name: '취소' })
+  expect(cancel).toHaveFocus()
+  expect(dialog().queryByText(/기다리던 다음 작업/)).toBeNull()
+  await user.click(cancel)
+  expect(trigger).toHaveFocus()
+  await user.click(trigger)
+  await user.keyboard('{Escape}')
+  expect(trigger).toHaveFocus()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  await user.click(trigger)
+  expect(sent).not.toHaveBeenCalled()
+  await user.click(dialog().getByRole('button', { name: '버리기' }))
+  expect(await card.findByRole('button', { name: '버리는 중…' })).toBeDisabled()
+  expect(card.getByRole('button', { name: '이어서 하기' })).toBeDisabled()
+  expect(sent).toHaveBeenCalledTimes(1)
+  expect(sent).toHaveBeenCalledWith('POST', undefined)
+  finish(Response.json({ error: { message: '정리 실패' } }, { status: 409 }))
+  expect(await card.findByRole('alert')).toHaveTextContent('정리 실패 (409)')
+  await user.click(trigger)
+  await user.click(dialog().getByRole('button', { name: '버리기' }))
+  expect(await card.findByText('거절됨')).toBeVisible()
+  expect(sent).toHaveBeenCalledTimes(2)
+  expect(card.queryByText('이어서 하기')).toBeNull()
+})
+
+test('버리기 확인 창에 기다리는 다음 작업을 안내한다', async () => {
+  seedCards()
+  const chat = currentChat()
+  updateConversation(chat.id, {
+    messages: chat.messages.map(turn => ({
+      ...turn,
+      cards: turn.cards.map(card => card.id === 'two'
+        ? { ...card, runId: 'next', depends_on: ['one'] } : card),
+    })),
+  })
+  const old = { ...run, id: 'old', repo: '/work/sample', stopped: true }
+  const next = { ...old, id: 'next', stopped: false }
+  const user = setup(async path => {
+    if (path === '/api/runs') return Response.json([old, next])
+    const parent = path.endsWith('/old')
+    return Response.json({ run: parent ? old : next, state: parent ? 'testing' : 'created', attempt: 1, events: [] })
+  }, 'subscription', true)
+  const card = within(await screen.findByRole('article', { name: 'one' }))
+  await user.click(await card.findByRole('button', { name: '버리기' }))
+  expect(screen.getByRole('dialog', { name: '작업 버리기' })).toHaveTextContent(
+    '이 작업을 기다리던 다음 작업도 시작하지 않아요.',
+  )
+})
+
+test.each([
+  ['병합 충돌: a', true],
+  ['병합 전 테스트 실패: 종료 코드 1', false],
+  ['원본 작업 트리에 변경이 있습니다.', false],
+] as const)('상세 화면의 병합 안내와 의견 기본값 %s', async (reason, conflict) => {
+  useNames.setState({ worker: '작가' })
+  const requests = vi.fn()
+  const user = setup(async (path, init) => {
+    if (path.endsWith('/runs')) return Response.json([run])
+    if (path.endsWith('/diff')) return Response.json({ diff: '변경' })
+    if (path.endsWith('/revise')) {
+      requests(JSON.parse(String(init.body)))
+      return Response.json({ id: run.id, state: 'implementing' })
+    }
+    return Response.json({ run, state: 'awaiting_approval', attempt: 1, events: [
+      { seq: 1, type: 'state_changed', payload: { from: 'merging', to: 'awaiting_approval', reason } },
+    ] })
+  })
+  await user.click(await screen.findByRole('tab', { name: '변경' }))
+  const alert = await screen.findByRole('alert')
+  expect(alert).toHaveTextContent(reason)
+  expect(alert.textContent?.includes('원본의 같은 부분이 그 사이에 바뀌었어요.')).toBe(conflict)
+  if (conflict) expect(alert).toHaveTextContent('작가가 양쪽 내용을 합쳐요.')
+  await user.click(screen.getByText('고칠 점 말하기'))
+  const input = screen.getByLabelText('어떤 점을 고칠까요?')
+  expect(input).toHaveValue(conflict ? '원본에서 바뀐 내용과 이 작업을 모두 살려서 합쳐 줘.' : '')
+  await user.clear(input)
+  await user.type(input, '두 함수 모두 유지해 주세요')
+  await user.click(screen.getByText('다시 맡기기'))
+  await waitFor(() => expect(requests).toHaveBeenCalledWith({ feedback: '두 함수 모두 유지해 주세요' }))
+})
+
+test('알림으로 이동할 때 확인 창을 기다리고 대화 초안을 보존합니다', async () => {
+  let open!: (id: string) => void
+  const unsubscribe = vi.fn()
+  const onOpenRun = (callback: typeof open) => {
+    open = callback
+    return unsubscribe
+  }
+  vi.stubGlobal('banjang', { onOpenRun })
+  const other = { ...run, id: 'other', task: '알림 대상' }
+  const user = setup(async path => path.endsWith('/runs') ? Response.json([run, other])
+    : Response.json({ run: path.endsWith('/other') ? other : run, state: 'implementing', attempt: 1, events: [] }),
+  'subscription', true)
+  await user.click(screen.getByRole('button', { name: '설정' }))
+  const toggle = screen.getByRole('checkbox', { name: '알림' })
+  expect(toggle).toBeChecked()
+  await user.click(toggle)
+  expect(localStorage.getItem('banjang-notifications')).toBe('false')
+  await user.click(toggle)
+  localStorage.removeItem('banjang-notifications')
+  await user.click(screen.getByRole('button', { name: '대화로 돌아가기' }))
+  await user.type(screen.getByLabelText('메시지'), '작성 중')
+  const dialog = document.createElement('dialog')
+  dialog.open = true
+  dialog.textContent = '승인 전 확인'
+  document.body.append(dialog)
+  try {
+    open('other')
+    expect(dialog).toHaveTextContent('승인 전 확인')
+    expect(useUI.getState().selected).toBeNull()
+  } finally {
+    dialog.remove()
+  }
+  expect(await screen.findByRole('heading', { name: '알림 대상' })).toBeVisible()
+  await user.click(screen.getByRole('button', { name: '대화로 돌아가기' }))
+  expect(screen.getByLabelText('메시지')).toHaveValue('작성 중')
+  cleanup()
+  expect(unsubscribe).toHaveBeenCalledOnce()
+})
+
+test('알림을 꺼도 답변은 대화에 남습니다', async () => {
+  const user = openChat(async () => Response.json({ reply: '저장된 답변', tasks: [] }))
+  chooseNotifications(false)
+  try {
+    await sendChatMessage(user, '질문')
+    await screen.findByText('저장된 답변')
+    expect(window.banjang.notify).not.toHaveBeenCalled()
+  } finally {
+    chooseNotifications(true)
+    localStorage.removeItem('banjang-notifications')
+  }
+})
+
+test.each(['삭제', '삭제 후 실패', '길이 변경'])('%s 시 늦은 응답은 알리지 않습니다', async mode => {
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const user = openChat(() => pending)
+  await sendChatMessage(user, '질문')
+  await screen.findByText('반장 생각 중…')
+  const id = currentChat().id
+  await act(async () => {
+    if (mode === '길이 변경') updateConversation(id, { messages: [] })
+    else deleteConversation(id)
+    finish(mode === '삭제 후 실패'
+      ? Response.json({ error: { message: '실패' } }, { status: 409 })
+      : Response.json({ reply: '버릴 답변', tasks: [] }))
+    await pending
+  })
+  expect(currentChat().messages).toEqual([])
+  expect(window.banjang.notify).not.toHaveBeenCalled()
+})
+
+test('대화 알림은 확인 창이 닫힌 뒤 설정에서 이동하고 삭제된 대화는 무시합니다', async () => {
+  const id = currentChat().id
+  updateConversation(id, { messages: [{ role: 'user', text: '기존 질문', cards: [] }] })
+  newConversation()
+  const other = currentChat().id
+  let open!: (id: string) => void
+  const unsubscribe = vi.fn()
+  vi.stubGlobal('banjang', { onOpenChat: (callback: typeof open) => {
+    open = callback
+    return unsubscribe
+  } })
+  const user = setup(async () => Response.json([]), 'subscription', true)
+  await user.click(screen.getByRole('button', { name: '설정' }))
+  const dialog = document.createElement('dialog')
+  dialog.open = true
+  document.body.append(dialog)
+  try {
+    open(id)
+    expect(currentChat().id).toBe(other)
+    expect(screen.getByRole('checkbox', { name: '알림' })).toBeVisible()
+  } finally {
+    dialog.remove()
+  }
+  await waitFor(() => expect(currentChat().id).toBe(id))
+  expect(chatArea().getByText('기존 질문')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: '설정' }))
+  document.body.append(dialog)
+  try {
+    open(other)
+    act(() => deleteConversation(other))
+  } finally {
+    await act(async () => { dialog.remove() })
+  }
+  expect(currentChat().id).toBe(id)
+  expect(screen.getByRole('checkbox', { name: '알림' })).toBeVisible()
+  cleanup()
+  expect(unsubscribe).toHaveBeenCalledOnce()
 })
