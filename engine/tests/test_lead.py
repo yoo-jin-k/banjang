@@ -80,6 +80,10 @@ def test_worker_command_instructions(tmp_path):
         tmp_path, AgentChoice(kind="claude"), MESSAGES, workspace=tmp_path, invoke=fake
     )
     prompt = fake.call_args.args[0]
+    assert "http:// 또는 https://로 시작하는 전체 주소" in prompt
+    assert "앱 안에서 대화와 나란히" in prompt
+    assert "확인하지 않았다고 밝히고 지어내지" in prompt
+    assert "localhost 주소는 서버가 켜져 있어야" in prompt
     assert "엔진이 정한 테스트 명령 하나뿐" in prompt
     assert "지시문 끝에 자동으로 안내" in prompt
     assert "특정 테스트 명령이나 다른 셸 명령 실행을 직접 적지 마세요" in prompt

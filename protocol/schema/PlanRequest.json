@@ -79,6 +79,17 @@
           "title": "Depends On",
           "type": "array"
         },
+        "reviewer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "agent": {
           "$ref": "#/$defs/AgentChoice"
         }

@@ -592,3 +592,28 @@ def test_revise_marker_conflict_and_release(client, db, flow):
     )
     assert response.status_code == 200
     job.execute("reject", "종료")
+
+
+def test_start_reviewer_preflight(client, flow, monkeypatch):
+    from banjang import billing
+
+    body = {"workflow_path": str(flow), "reviewer": {"kind": "codex", "model": "test"}}
+    original = billing.check_auth
+
+    def auth(agent, cwd):
+        if agent == "codex":
+            return billing.AuthCheck(
+                agent=agent, method="not_logged_in", detail="로그인 필요"
+            )
+        return original(agent, cwd)
+
+    monkeypatch.setattr(billing, "check_auth", auth)
+    assert client.post("/api/runs", json=body).status_code == 409
+    assert client.get("/api/runs").json() == []
+    monkeypatch.setattr(billing, "check_auth", original)
+    key = client.post("/api/runs", json=body).json()["id"]
+    events = client.get(f"/api/runs/{key}").json()["events"]
+    workflow = next(
+        e["payload"]["workflow"] for e in events if e["type"] == "workflow_loaded"
+    )
+    assert workflow["review"] == {"kind": "agent", "agent": body["reviewer"]}

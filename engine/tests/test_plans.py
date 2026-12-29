@@ -34,7 +34,8 @@ def test_invalid_plan(tmp_path, flow, names):
         assert client.get("/api/runs").json() == []
 
 
-def test_plan_preflight(tmp_path, flow, monkeypatch):
+@pytest.mark.parametrize("role", ["agent", "reviewer"])
+def test_plan_preflight(tmp_path, flow, monkeypatch, role):
     checked = []
 
     def check(agent, repo):
@@ -44,7 +45,7 @@ def test_plan_preflight(tmp_path, flow, monkeypatch):
 
     monkeypatch.setattr(billing, "check_auth", check)
     body = plan(flow, "a", "b")
-    body["tasks"][1]["agent"]["kind"] = "codex"
+    body["tasks"][1][role] = {"kind": "codex"}
     app = create_app(tmp_path / "db", "test", runner=lambda *_: None)
     with TestClient(app) as client:
         assert client.post("/api/plans", json=body).status_code == 401

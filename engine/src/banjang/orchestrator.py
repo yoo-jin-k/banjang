@@ -22,6 +22,15 @@ class ReviewResult:
     approved: bool
     feedback: str
     retryable: bool = True
+    skipped: bool = False
+
+    @property
+    def outcome(self) -> str:
+        if self.skipped:
+            return "skipped"
+        if self.approved:
+            return "passed"
+        return "changes_requested" if self.retryable else "unfinished"
 
 
 @dataclass
@@ -98,6 +107,7 @@ class Orchestrator:
 
             seq = len(events)
             batch = []
+            review = None
             if error:
                 target, reason = RunState.FAILED, error
             elif state is RunState.CREATED:
@@ -113,13 +123,30 @@ class Orchestrator:
                 seq += 1
                 self.steps.check_running()
                 self.steps.cost.clear()
-                target, reason = self._execute(run["task"], snap)
+                result = self._execute(run["task"], snap)
+                if isinstance(result, ReviewResult):
+                    review = result.outcome
+                    target = RunState.AWAITING_APPROVAL
+                    reason = result.feedback or (
+                        "검토 통과" if result.approved else "수정 요청"
+                    )
+                    if review == "changes_requested" and self._can_retry(snap):
+                        target = RunState.IMPLEMENTING
+                else:
+                    target, reason = result
                 if snap.revising or not is_terminal(target):
                     error = self.steps.failure()
-                if error:
+                # 테스트를 통과했다면 시간 초과는 다음 검토 단계에서 처리합니다.
+                if error and not (
+                    target is RunState.REVIEWING and error == RUN_TIMEOUT
+                ):
                     target, reason = RunState.FAILED, error
                 step.update(self.steps.cost)
                 batch.append(("step_finished", {**step, "summary": reason[:500]}))
+            if state is RunState.REVIEWING and error:
+                review = "unfinished"
+                if error == RUN_TIMEOUT:
+                    target = RunState.AWAITING_APPROVAL
             revision_failed = (
                 snap.revising
                 and target in {RunState.FAILED, RunState.USAGE_LIMITED}
@@ -129,6 +156,8 @@ class Orchestrator:
                 target = RunState.AWAITING_APPROVAL
             transition(state, target)
             change = {"from": state.value, "to": target.value, "reason": reason}
+            if review:
+                change["review"] = review
             if revision_failed:
                 change["revision_failed"] = True
             if state is RunState.CREATED:
@@ -139,10 +168,14 @@ class Orchestrator:
                 self.steps.check_running()
             self.store.append_events(run_id, batch, seq)
 
-    def _execute(self, task: str, snap: RunSnapshot) -> tuple[RunState, str]:
+    def _can_retry(self, snap: RunSnapshot) -> bool:
         limit = self.max_retries if snap.max_retries is None else snap.max_retries
         attempt = snap.attempt - snap.revision_offset
-        retry = RunState.IMPLEMENTING if attempt <= limit else RunState.FAILED
+        return attempt <= limit
+
+    def _execute(
+        self, task: str, snap: RunSnapshot
+    ) -> tuple[RunState, str] | ReviewResult:
         if snap.state is RunState.IMPLEMENTING:
             task = snap.prompt(task)
             prompt = task
@@ -163,22 +196,15 @@ class Orchestrator:
                 return RunState.FAILED, test.error
             if test.ok:
                 return RunState.REVIEWING, self.steps.test_success
-            if retry is RunState.IMPLEMENTING:
+            if self._can_retry(snap):
                 # 복원 시 원래 작업을 중복해서 붙이지 않도록 피드백 부분만 저장합니다.
-                return retry, feedback_prompt("", test).strip()
+                return RunState.IMPLEMENTING, feedback_prompt("", test).strip()
             log = tail(f"{test.stdout}\n{test.stderr}".strip())
             return RunState.FAILED, log or f"테스트 종료 코드 {test.exit_code}"
         if snap.state is RunState.REVIEWING:
             if snap.revisions and self.steps.review_task:
-                review = self.steps.review_task(snap.prompt(task))
-            else:
-                review = self.steps.review()
-            if review.approved:
-                return RunState.AWAITING_APPROVAL, review.feedback or "검토 통과"
-            return (
-                retry if review.retryable else RunState.FAILED,
-                review.feedback or "수정 요청",
-            )
+                return self.steps.review_task(snap.prompt(task))
+            return self.steps.review()
         if snap.state is RunState.MERGING:
             merge = self.steps.merge()
             if merge.ok:

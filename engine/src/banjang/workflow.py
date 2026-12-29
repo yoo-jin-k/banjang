@@ -81,6 +81,7 @@ class Tests(Settings):
 
 
 class Review(Settings):
+    agent: AgentChoice | None = None
     kind: Literal["none", "agent"] = "none"
 
 

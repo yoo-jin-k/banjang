@@ -82,7 +82,13 @@ def test_budget_exhausted(store, steps, tmp_path, review_failure):
     steps.run_tests.side_effect = [FAIL, PASS if review_failure else FAIL]
     steps.review.return_value = ReviewResult(False, "수정")
     key = Orchestrator(store, steps, max_retries=1).start("작업", tmp_path)
-    assert store.run(key)["status"] == "failed"
+    if review_failure:
+        events = store.events(key)
+        assert replay(events).state is RunState.AWAITING_APPROVAL
+        assert events[-1]["payload"]["review"] == "changes_requested"
+        assert events[-1]["payload"]["reason"] == "수정"
+    else:
+        assert store.run(key)["status"] == "failed"
     assert steps.implement.call_count == 2
 
 
@@ -217,3 +223,36 @@ def test_revision_retry_budget_and_prompts(store, steps, tmp_path):
         assert prompt.index("첫 의견") < prompt.index("이번 요청")
         assert "두 번째 의견" in prompt
     assert "검토 로그" in prompts[5]
+
+
+@pytest.mark.parametrize("during", [False, True])
+@pytest.mark.parametrize(
+    "error", ["실행 시간 초과", "작업 트리가 없습니다.", "작업 브랜치가 다릅니다."]
+)
+def test_review_failure_boundary(store, steps, tmp_path, during, error):
+    from banjang.orchestrator import RUN_TIMEOUT
+
+    key = store.start_run("작업", tmp_path)
+    current = "created"
+    for target in ("implementing", "testing", "reviewing"):
+        store.append(
+            key, "state_changed", {"from": current, "to": target, "reason": "진행"}
+        )
+        current = target
+
+    def failure():
+        if replay(store.events(key)).state is RunState.REVIEWING and (
+            not during or steps.review.called
+        ):
+            return error
+        return None
+
+    steps.failure = failure
+    snap = Orchestrator(store, steps).resume(key)
+    assert steps.review.call_count == int(during)
+    expected = RunState.AWAITING_APPROVAL if error == RUN_TIMEOUT else RunState.FAILED
+    assert snap.state is expected
+    change = [e["payload"] for e in store.events(key) if e["type"] == "state_changed"][
+        -1
+    ]
+    assert change["review"] == "unfinished" and change["reason"] == error

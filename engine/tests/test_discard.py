@@ -92,6 +92,7 @@ def test_discard(store, client, job, states, monkeypatch):
                 "from": states.split()[-1],
                 "to": "rejected",
                 "reason": "멈춘 작업을 버렸습니다.",
+                **({"review": "unfinished"} if states.endswith("reviewing") else {}),
             },
         ),
         ("worktree_removed", {"branch": wt.branch}),

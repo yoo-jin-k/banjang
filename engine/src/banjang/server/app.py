@@ -22,7 +22,7 @@ from ..state import InvalidTransition, RunState, is_terminal
 from ..store import EventStore
 from ..usage import UsageCache
 from ..wiring import WAIT_FOR_MERGE, WorkflowRun, dependency_states, discard_job
-from ..workflow import Tests, Workflow, load_workflow, normalize_branch
+from ..workflow import Review, Tests, Workflow, load_workflow, normalize_branch
 from . import auth, workspace
 from .login import Logins
 from .models import (
@@ -384,7 +384,9 @@ def create_app(
         return project_settings(root, (command, setup))
 
     def resolve(
-        body: StartRequest, settings: dict[Path, Tests | None] | None = None
+        body: StartRequest,
+        settings: dict[Path, Tests | None] | None = None,
+        checked: set[tuple[billing.AgentName, Path]] | None = None,
     ) -> Workflow:
         try:
             if body.workflow_path is None:
@@ -413,6 +415,8 @@ def create_app(
                     raise HTTPException(422, "순서표의 저장소가 대화 폴더와 다릅니다.")
             if body.agent is not None:
                 workflow = workflow.with_agent(body.agent)
+            if body.reviewer is not None:
+                workflow.review = Review(kind="agent", agent=body.reviewer)
             if body.task is not None:
                 data = workflow.model_dump()
                 data["task"] = body.task
@@ -422,7 +426,15 @@ def create_app(
         except (OSError, ValueError) as exc:
             raise HTTPException(422, "순서표 경로와 내용을 확인해 주세요.") from exc
         if workflow.billing is billing.BillingMode.SUBSCRIPTION:
-            check_subscription(workflow.agent.kind, workflow.repo)
+            if checked is None:
+                checked = set()
+            reviewer = (
+                workflow.review.agent if workflow.review.kind == "agent" else None
+            )
+            for choice in (workflow.agent, reviewer):
+                if choice and (choice.kind, workflow.repo) not in checked:
+                    check_subscription(choice.kind, workflow.repo)
+                    checked.add((choice.kind, workflow.repo))
         return workflow
 
     @app.post("/api/chat/compact")
@@ -460,6 +472,7 @@ def create_app(
 
     def prepare_plan(body: PlanRequest) -> dict[str, str]:
         settings: dict[Path, Tests | None] = {}
+        checked: set[tuple[billing.AgentName, Path]] = set()
         workflows = {
             item.id: resolve(
                 StartRequest(
@@ -469,8 +482,10 @@ def create_app(
                     title=item.title,
                     branch=item.branch or normalize_branch(f"feature/{item.id}"),
                     agent=item.agent,
+                    reviewer=item.reviewer,
                 ),
                 settings,
+                checked,
             )
             for item in body.tasks
         }
@@ -551,7 +566,7 @@ def create_app(
                         if not is_terminal(snap.state):
                             interrupt(store, key, "앱이 종료되어 멈췄습니다.")
                         return Result(id=key, state=snap.state)
-                    if snap.revising:
+                    if snap.revising or snap.state is RunState.REVIEWING:
                         error = WorkflowRun.open(store, key).failure()
                         recoverable = error in {None, RUN_TIMEOUT}
                         reason = "의견을 반영하는 중 실행이 중단됐습니다."
@@ -567,7 +582,10 @@ def create_app(
                             "to": target.value,
                             "reason": error or reason,
                         }
-                        if recoverable:
+                        if snap.state is RunState.REVIEWING:
+                            payload["review"] = "unfinished"
+                            payload["reason"] = error or "검토 실행 오류"
+                        elif recoverable:
                             payload["revision_failed"] = True
                         store.append_events(
                             key, [("state_changed", payload)], len(events)

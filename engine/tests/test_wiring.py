@@ -689,7 +689,12 @@ def test_revision_failure_keeps_worktree(job, monkeypatch, failure):
     snap = job.execute()
     assert snap.state == RunState.AWAITING_APPROVAL
     payload = job.store.events(job.run_id)[-1]["payload"]
-    assert payload["revision_failed"] is True and payload["reason"]
+    if failure == "review":
+        assert payload["review"] == "unfinished"
+        assert payload["reason"] == "검토 응답 형식 오류"
+        assert "revision_failed" not in payload
+    else:
+        assert payload["revision_failed"] is True and payload["reason"]
     assert (path / "b").read_text() == "added\n"
     if failure == "tests":
         assert (path / "a").read_text() == "invalid"
@@ -720,3 +725,145 @@ def test_revise_after_merge_test_artifacts(job):
     assert resumed.execute().state == RunState.AWAITING_APPROVAL
     assert resumed.execute("approve").state == RunState.SUCCEEDED
     assert (wt.repo / "extra").read_text() == "추가"
+
+
+def test_review_response_boundaries():
+    valid = '{"approved":true,"feedback":"좋아요"}'
+    fence = "```"
+    assert parse_review(f"{fence}json\n{valid}\n{fence}").approved
+    assert parse_review(valid + valid).outcome == "unfinished"
+    assert parse_review("설명 " + valid).outcome == "unfinished"
+    assert parse_review('{"approved":false,"feedback":" "}').feedback == "수정 요청"
+    assert len(parse_review(valid.replace("좋아요", "가" * 5000)).feedback) == 4000
+
+
+def test_separate_review_retry_and_revision(job, monkeypatch):
+    from banjang.adapters import claude, codex
+    from banjang.adapters.base import AgentResult, AgentStatus
+    from banjang.workflow import AgentChoice
+
+    job.workflow.review.agent = AgentChoice(kind="codex", model="review-model")
+    worker = claude.run_agent
+    prompts = []
+    reviews = []
+
+    def implement(prompt, cwd, **options):
+        assert not options["read_only"]
+        prompts.append(prompt)
+        return worker(prompt, cwd, **options)
+
+    def review(prompt, cwd, **options):
+        assert options["read_only"] and options["model"] == "review-model"
+        assert cwd == job.worktree.path and "수정" in prompt
+        assert len(prompt.encode()) < 100000 and "잘렸습니다" in prompt
+        reviews.append(prompt)
+        answer = '{"approved":true,"feedback":"확인 완료"}'
+        if len(reviews) == 1:
+            answer = '{"approved":false,"feedback":"a 경계값 누락"}'
+        return AgentResult(AgentStatus.SUCCESS, answer, cost_usd=0.03)
+
+    monkeypatch.setattr(claude, "run_agent", implement)
+    monkeypatch.setattr(codex, "run_agent", review)
+    monkeypatch.setattr("banjang.wiring.worktree_diff", lambda wt: "변경" * 80000)
+    assert job.execute().state is RunState.AWAITING_APPROVAL
+    assert len(prompts) == 2 and "검토 수정 요청:\na 경계값 누락" in prompts[1]
+    events = job.store.events(job.run_id)
+    assert events[-1]["payload"]["review"] == "passed"
+    assert events[-2]["payload"]["cost_usd"] == 0.03
+    assert events[-2]["payload"]["cost_kind"] == "estimated"
+    job.revise("추가 의견")
+    assert job.execute().state is RunState.AWAITING_APPROVAL
+    assert len(reviews) == 3 and "추가 의견" in reviews[-1]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["failed", "not_run", "usage_limited", "timeout", "login", "invalid", "changes"],
+)
+def test_review_keeps_tested_work(job, monkeypatch, case):
+    from banjang import billing
+    from banjang.adapters import codex
+    from banjang.adapters.base import AgentResult, AgentStatus
+    from banjang.workflow import AgentChoice
+
+    job.workflow.review.agent = AgentChoice(kind="codex")
+    calls = []
+
+    def auth(agent, cwd):
+        method = (
+            "not_logged_in" if case == "login" and agent == "codex" else "subscription"
+        )
+        return billing.AuthCheck(agent=agent, method=method, detail="로그인 확인")
+
+    def review(*args, **options):
+        calls.append(options)
+        if case == "timeout":
+            raise TimeoutError
+        if case == "changes":
+            return AgentResult(
+                AgentStatus.SUCCESS, '{"approved":false,"feedback":"누락"}'
+            )
+        if case == "invalid":
+            return AgentResult(AgentStatus.SUCCESS, "잘못된 응답")
+        return AgentResult(AgentStatus(case), "검토 중단")
+
+    monkeypatch.setattr(billing, "check_auth", auth)
+    monkeypatch.setattr(codex, "run_agent", review)
+    assert job.execute().state is RunState.AWAITING_APPROVAL
+    assert (job.worktree.path / "a").read_text() == "new\n"
+    payload = job.store.events(job.run_id)[-1]["payload"]
+    assert "revision_failed" not in payload and payload["reason"]
+    if case == "changes":
+        assert payload["review"] == "changes_requested" and payload["reason"] == "누락"
+        assert len(calls) == job.workflow.limits.max_retries + 1
+    else:
+        assert payload["review"] == "unfinished"
+        assert len(calls) == (0 if case == "login" else 1)
+
+
+def test_old_review_config_and_skip(job):
+    from banjang.workflow import Workflow
+
+    data = job.workflow.model_dump()
+    data["review"] = {"kind": "agent"}
+    assert Workflow.model_validate(data).review.agent is None
+    job.workflow.review.kind = "none"
+    assert job.execute().state is RunState.AWAITING_APPROVAL
+    change = job.store.events(job.run_id)[-1]["payload"]
+    assert change["review"] == "skipped" and change["reason"] == "검토 생략"
+
+
+def test_stop_separate_reviewer(job, monkeypatch):
+    from banjang.adapters import codex
+    from banjang.replay import replay
+    from banjang.workflow import AgentChoice
+
+    job.workflow.review.agent = AgentChoice(kind="codex")
+    stopped = False
+
+    def check_running():
+        if stopped:
+            raise InterruptedError
+
+    def stop(prompt, cwd, **options):
+        nonlocal stopped
+        stopped = True
+        options["check_running"]()
+
+    monkeypatch.setattr(codex, "run_agent", stop)
+    with pytest.raises(InterruptedError):
+        job.execute(check_running=check_running)
+    events = job.store.events(job.run_id)
+    assert replay(events).state is RunState.REVIEWING
+    assert events[-1]["type"] == "step_started"
+    assert (job.worktree.path / "a").read_text() == "new\n"
+
+
+def test_adapter_timeout_reason():
+    from banjang.adapters.claude import parse_agent_output
+    from banjang.adapters.codex import parse_codex_output
+    from banjang.runner import CommandResult
+
+    for parse in (parse_agent_output, parse_codex_output):
+        result = parse(CommandResult([], None, "", "", "시간 초과: 1초"))
+        assert "시간 초과" in result.summary

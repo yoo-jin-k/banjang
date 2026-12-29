@@ -42,6 +42,8 @@ def build_codex_args(
 
 def parse_codex_output(raw: CommandResult) -> AgentResult:
     if raw.error:
+        if raw.error.startswith("시간 초과:"):
+            return AgentResult(AgentStatus.NOT_RUN, "에이전트 실행 시간 초과")
         return AgentResult(AgentStatus.NOT_RUN, "에이전트 실행 불가")
 
     failed = raw.exit_code != 0

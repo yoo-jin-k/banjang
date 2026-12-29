@@ -81,6 +81,17 @@
       "default": null,
       "title": "Repo"
     },
+    "reviewer": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentChoice"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "title": {
       "anyOf": [
         {

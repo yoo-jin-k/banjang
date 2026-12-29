@@ -64,6 +64,8 @@ def parse_agent_output(raw: CommandResult) -> AgentResult:
     입출력과 분리된 순수 함수라서 실제 AI를 부르지 않고도 테스트할 수 있습니다.
     """
     if raw.error:
+        if raw.error.startswith("시간 초과:"):
+            return AgentResult(AgentStatus.NOT_RUN, "에이전트 실행 시간 초과")
         return AgentResult(AgentStatus.NOT_RUN, "에이전트 실행 불가")
 
     text = f"{raw.stdout}\n{raw.stderr}".lower()

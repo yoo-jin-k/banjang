@@ -49,6 +49,7 @@ class RunSource(Message):
 
 
 class StartRequest(RunSource):
+    reviewer: AgentChoice | None = None
     title: TaskTitle = None
     branch: TaskBranch = None
     agent: AgentChoice | None = None
@@ -93,6 +94,7 @@ class ProposedTask(Message):
 
 
 class PlanTask(ProposedTask):
+    reviewer: AgentChoice | None = None
     agent: AgentChoice
 
 
