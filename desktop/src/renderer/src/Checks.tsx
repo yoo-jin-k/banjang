@@ -5,7 +5,7 @@ import { ProjectTestButton } from './ProjectTestButton'
 
 const names = ['테스트', '검토', '승인', '병합 전 테스트', '병합'] as const
 type Name = typeof names[number]
-type Outcome = '통과' | '실패' | '생략' | '진행 중' | '아직 안 함' | '기록 부족'
+type Outcome = '못 마침' | '통과' | '실패' | '생략' | '진행 중' | '아직 안 함' | '기록 부족'
 type Result = { status: Outcome; count: number; reason?: string }
 
 export function checkResults(detail: Detail) {
@@ -41,7 +41,14 @@ export function checkResults(detail: Detail) {
       skip ||= reason === '테스트 생략'
       record('테스트', to !== 'reviewing' ? '실패' : skip ? '생략' : '통과', reason)
     }
-    if (from === 'reviewing') record('검토', to === 'awaiting_approval' ? '통과' : '실패', reason)
+    if (from === 'reviewing') {
+      const status = payload.review === 'passed' ? '통과'
+        : payload.review === 'changes_requested' ? '실패'
+        : payload.review === 'unfinished' ? '못 마침'
+        : payload.review === 'skipped' || reason === '검토 생략' ? '생략'
+        : to === 'awaiting_approval' ? '통과' : '실패'
+      record('검토', status, reason)
+    }
     if (from === 'awaiting_approval') record('승인', to === 'merging' ? '통과' : '실패', reason)
     if (from === 'merging') {
       // 병합과 직전 테스트가 하나의 전이로 기록되므로 성공 근거가 없으면 통과로 추정하지 않습니다.
@@ -89,9 +96,9 @@ function RunChecks({ api, id }: { api: Api; id: string }) {
               {result?.status ?? '아직 안 함'}{result && result.count > 1 && ' (' + result.count + '회)'}
             </span>
           </div>
-          {result?.status === '실패' && <details className="text-xs text-muted">
-            <summary>{name} 실패 이유</summary>
-            <p className="whitespace-pre-wrap">{result.reason}</p>
+          {(result?.status === '실패' || result?.status === '못 마침') && <details className="text-xs text-muted">
+            <summary>{name} {result.status} 이유</summary>
+            <p className="whitespace-pre-wrap break-all">{result.reason}</p>
           </details>}
         </div>
       })}

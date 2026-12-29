@@ -1,17 +1,18 @@
+import { messageLinks } from '../../webAddress'
 import { notifyReply } from './notifications'
 import { descriptions, roles, useNames } from './names'
-import { DiscardButton, ResumeButton, StopButton } from './RunInfo'
+import { DiscardButton, ResumeButton, ReviewerLabel, StopButton } from './RunInfo'
 import { hasMergeConflict, Revision, useRevision } from './Revision'
 import { revisionSeq, runDetailQuery } from './runDetailQuery'
 import { useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { useIsFetching, useIsMutating, useMutationState, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { createPortal } from 'react-dom'
-import { ArrowUp, ChevronDown, FileText, Folder, LoaderCircle, Plus } from 'lucide-react'
+import { ArrowUp, ChevronDown, Folder, LoaderCircle, Plus } from 'lucide-react'
 import { ProjectTestButton } from './ProjectTestButton'
 import { AgentDialog, useAgentStatus } from './AgentDialog'
 import { inlineSvgLimit } from '../../shared'
 import type { AgentChoice, Api, ChatFile, ChatMessage, Detail, Run } from './api'
-import { activeConversation, newConversation, updateConversation, type Turn, updateCard, useChat, useStorageWarning, type Card } from './chatStore'
+import { defaultAgent, activeConversation, newConversation, updateConversation, type Turn, updateCard, useChat, useStorageWarning, type Card } from './chatStore'
 import { Button } from './components/ui/button'
 
 function Choice({
@@ -66,6 +67,8 @@ function Choice({
 function AgentSettings({ api, login, disabled }: { api: Api; login: boolean; disabled: boolean }) {
   const names = useNames()
   const chat = useChat(activeConversation)
+  const ending = names.worker.charCodeAt(names.worker.length - 1) - 0xac00
+  const particle = ending >= 0 && ending <= 11171 && !(ending % 28) ? '와' : '과'
   const trigger = useRef<HTMLButtonElement>(null)
   const modal = useRef<HTMLDialogElement>(null)
   const [open, setOpen] = useState(false)
@@ -82,12 +85,12 @@ function AgentSettings({ api, login, disabled }: { api: Api; login: boolean; dis
   return (
     <>
       <Button ref={trigger} size="sm" variant="outline" disabled={disabled} aria-haspopup="dialog"
-        className="max-w-full h-auto min-h-7 flex-wrap" onClick={() => setOpen(true)}>
+        className="max-w-full w-40 h-auto min-h-7 flex-wrap" onClick={() => setOpen(true)}>
         AI 설정{login && <span className="text-waiting">구독 로그인 필요</span>}
       </Button>
       {open && (
         <dialog ref={modal} aria-label="AI 설정"
-          className="m-auto w-96 max-w-[95vw] rounded-xl border bg-panel text-ink"
+          className="m-auto w-96 max-w-[95vw] max-h-[90vh] overflow-auto rounded-xl border bg-panel text-ink"
           onCancel={event => {
             if (event.target !== event.currentTarget) return
             event.preventDefault()
@@ -104,6 +107,24 @@ function AgentSettings({ api, login, disabled }: { api: Api; login: boolean; dis
                   change={choice => updateConversation(chat.id, { [role]: choice })} />
               </div>
             ))}
+            <div className="space-y-1">
+              <strong>검토</strong>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={!!chat.reviewer} disabled={disabled}
+                  onChange={event => updateConversation(chat.id, {
+                    reviewer: event.target.checked
+                      ? chat.worker.kind === 'claude' ? { kind: 'codex' } : defaultAgent
+                      : null,
+                  })} />
+                다른 AI에게 결과 검토 맡기기
+              </label>
+              <p className="text-xs text-muted">승인하기 전에 다른 AI가 바뀐 내용을 한 번 더 확인해요. 그만큼 사용량이 늘어요.</p>
+              {chat.reviewer && <Choice api={api} label="검토 AI" value={chat.reviewer} disabled={disabled}
+                change={reviewer => updateConversation(chat.id, { reviewer })} />}
+              {chat.reviewer?.kind === chat.worker.kind && <p className="text-xs text-waiting break-all">
+                {names.worker}{particle} 다른 AI를 고르면 놓친 문제를 찾기 더 좋아요.
+              </p>}
+            </div>
             <Button variant="outline" onClick={close}>닫기</Button>
           </div>
         </dialog>
@@ -195,7 +216,7 @@ function ContextMenu({ api, busy }: { api: Api; busy: boolean }) {
         {percent != null && <progress className="w-10 h-1 accent-primary" max={100} value={Math.min(100, percent)} />}
       </button>
       {open && (
-        <div className="absolute bottom-full right-0 mb-2 z-20 w-60 max-w-full rounded-xl border border-muted bg-panel p-3 space-y-2 text-xs">
+        <div data-floating="" className="absolute bottom-full right-0 mb-2 z-20 w-60 max-w-full rounded-xl border border-muted bg-panel p-3 space-y-2 text-xs">
           <p className="text-muted">{basis}</p>
           <button className="block px-2 enabled:hover:bg-raised disabled:text-muted" disabled={disabled || fresh}
             onClick={() => compact.mutate()}>압축하기</button>
@@ -218,19 +239,18 @@ function useDispatch(api: Api, chatId: string) {
   const cache = useQueryClient()
   const plan = useMutation({
     mutationKey: ['chat', chatId, 'run'],
-    mutationFn: ({ cards }: { index: number; cards: Card[] }) => {
+    mutationFn: ({ cards, reviewer }: { index: number; cards: Card[]; reviewer: AgentChoice | null }) => {
       const current = conversation(chatId)
       if (!current?.repo) throw new Error('대화 폴더를 확인하세요.')
       return api.startPlan({
-        ...(current.path ? { workflow_path: current.path } : {}),
         repo: current.repo,
-        tasks: cards.map(({ id, task, title, branch, agent, depends_on }) => ({ id, task, title, branch, agent, depends_on })),
+        tasks: cards.map(({ id, task, title, branch, agent, depends_on }) => ({ id, task, title, branch, agent, depends_on, reviewer: reviewer ?? undefined })),
       })
     },
     onError: (error, { index }) => {
       patchTurn(chatId, index, { dispatch: 'failed', dispatchError: error.message })
     },
-    onSuccess: ({ runs }, { index }) => {
+    onSuccess: ({ runs }, { index, reviewer }) => {
       const ids = new Map(runs.map(({ id, run_id }) => [id, run_id]))
       updateConversation(chatId, ({ messages }) => ({
         messages: messages.map((turn, i) =>
@@ -239,7 +259,7 @@ function useDispatch(api: Api, chatId: string) {
                 ...turn,
                 dispatch: 'started' as const,
                 cards: turn.cards.map((card) =>
-                  ids.has(card.id) ? { ...card, runId: ids.get(card.id), dispatchError: undefined } : card,
+                  ids.has(card.id) ? { ...card, reviewer, runId: ids.get(card.id), dispatchError: undefined } : card,
                 ),
               }
             : turn,
@@ -258,7 +278,7 @@ function useDispatch(api: Api, chatId: string) {
       predicate: (mutation) => (mutation.state.variables as { index: number }).index === index,
     })) return
     patchTurn(chatId, index, { dispatch: 'starting', dispatchError: undefined })
-    plan.mutate({ index, cards })
+    plan.mutate({ index, cards, reviewer: conversation(chatId)?.reviewer ?? null })
   }
   const send = useMutation({
     mutationKey: ['chat', chatId, 'send'],
@@ -300,7 +320,26 @@ const outcomes: Partial<Record<Detail['state'], string>> = {
   failed: '실패', usage_limited: '사용량 제한',
 }
 
-function describeRun(card: Card, detail: Detail) {
+function reviewNotice(detail: Detail, change?: Record<string, unknown>) {
+  if (change?.from !== 'reviewing' || change.to !== 'awaiting_approval' || change.revision_failed) return
+  const workflow = detail.events.find(event => event.payload.workflow)?.payload.workflow as
+    { agent?: AgentChoice; review?: { agent?: AgentChoice | null } } | undefined
+  const reviewer = workflow?.review?.agent
+  const different = reviewer && (reviewer.kind !== workflow?.agent?.kind ||
+    (reviewer.model ?? null) !== (workflow?.agent?.model ?? null))
+  const reason = String(change.reason ?? '')
+  switch (change.review) {
+    case 'passed':
+      return { title: different ? '다른 AI의 검토를 통과했어요.' : '검토를 통과했어요.',
+        reason: reason === '검토 통과' ? '' : reason, passed: true }
+    case 'changes_requested':
+      return { title: '검토에서 고칠 점이 남았어요. 의견을 보고 승인할지 정해 주세요.', reason }
+    case 'unfinished':
+      return { title: '검토를 마치지 못했어요. 바뀐 내용을 직접 확인해 주세요.', reason }
+  }
+}
+
+export function describeRun(card: Card, detail: Detail) {
   const { state, events } = detail
   const workflow = events.find((event) =>
     event.type === 'workflow_loaded' || event.type === 'worktree_created',
@@ -319,7 +358,9 @@ function describeRun(card: Card, detail: Detail) {
     event.type === 'state_changed' && event.payload.to === 'awaiting_approval',
   )?.payload
   const failure = last?.revision_failed ? '의견대로 고치지 못했습니다. ' + String(last.reason) : undefined
-  const notes = [...new Set([failure, summary, reason].filter((value) => typeof value === 'string' && value))]
+  const review = reviewNotice(detail, last)
+  const note = review && [review.title, Array.from(review.reason).slice(0, 300).join('')].join(' ').trim()
+  const notes = [...new Set([note, failure, summary, reason].filter((value) => typeof value === 'string' && value))]
   const agent = [card.agent.kind, card.agent.model].filter(Boolean).join(' ')
   return `${card.id} (${card.runId}) / ${agent} / ${outcomes[state]}${gate}\n` +
     Array.from(notes.join('\n') || '요약 없음').slice(0, 1000).join('')
@@ -389,6 +430,13 @@ export function MergeAlert({ detail, showPath = false }: { detail: Detail; showP
   const ending = worker.charCodeAt(worker.length - 1) - 0xac00
   const subject = ending >= 0 && ending <= 11171 && ending % 28 ? '이' : '가'
   const last = detail.events.findLast((event) => event.type === 'state_changed')?.payload
+  const review = reviewNotice(detail, last)
+  if (detail.state === 'awaiting_approval' && review) {
+    return <div role="status" className="w-full min-w-0 max-h-40 overflow-auto whitespace-pre-wrap break-all text-sm">
+      <p className={review.passed ? 'text-success' : 'text-waiting'}>{review.title}</p>
+      {review.reason && <p>{review.reason}</p>}
+    </div>
+  }
   if (detail.state === 'awaiting_approval' && last?.revision_failed) {
     return <div role="alert" className="min-w-0 whitespace-pre-wrap break-all text-failure">
       <p>의견대로 고치지 못했습니다. 지금까지 바뀐 내용은 남아 있습니다.</p>
@@ -465,7 +513,7 @@ function Decision({ api, id, view, inline = false, reported }: {
       </>}
     </div>
   return (
-    <div className="flex flex-wrap items-center gap-2 text-xs">
+    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 text-xs">
       {!inline && <><code className="break-all">{id}</code><span>{!merging && state && outcomes[state]}</span></>}
       {progress && <span role="status">{progress}</span>}
       {merging && <span role="status">병합 전 테스트 및 병합 중…</span>}
@@ -473,10 +521,10 @@ function Decision({ api, id, view, inline = false, reported }: {
       {state === 'awaiting_approval' && (
         <>
           <NextTaskNotice api={api} id={id} />
-          {!action.isPending && detail.data && <MergeAlert detail={detail.data} />}
           <Button size="sm" disabled={action.isPending || revision.blocked} onClick={() => action.mutate('approve')}>승인</Button>
           <Revision detail={detail.data} api={api} id={id} disabled={action.isPending} control={revision} />
           <Button size="sm" variant="outline" disabled={action.isPending || revision.blocked} onClick={() => action.mutate('reject')}>거절</Button>
+          {!action.isPending && detail.data && <MergeAlert detail={detail.data} />}
         </>
       )}
       {(action.error || detail.error) && <span role="alert">{(action.error ?? detail.error)?.message}</span>}
@@ -486,7 +534,24 @@ function Decision({ api, id, view, inline = false, reported }: {
 
 export type DraftInput = { focus: () => void; append: (message: string) => boolean }
 
+function messageBody(text: string, open: (url: string) => void) {
+  const parts: React.ReactNode[] = []
+  let start = 0
+  for (const { index, href, label } of messageLinks(text)) {
+    parts.push(text.slice(start, index), <a key={index} href={href} title={href}
+      className="text-running underline underline-offset-2"
+      onClick={event => {
+        event.preventDefault()
+        open(href)
+      }}>{label}</a>)
+    start = index + label.length
+  }
+  parts.push(text.slice(start))
+  return parts
+}
+
 export function Chat({
+  openWeb,
   addProject,
   ref,
   api,
@@ -504,10 +569,11 @@ export function Chat({
   view: (id: string) => void
   ref?: React.Ref<DraftInput>
   renderStatus: (id: string, ordered: boolean) => React.ReactNode
+  openWeb: (url: string) => void
   fileOpen: boolean
   visible: boolean
 }) {
-  const { id: chatId, repo, path, lead, worker, auto, messages, contextStart, summary } = useChat(activeConversation)
+  const { id: chatId, repo, lead, worker, reviewer, auto, messages, contextStart, summary } = useChat(activeConversation)
   const names = useNames()
   const noProjects = useChat(state => !state.projects.length)
   const welcome = noProjects && !repo && !messages.length
@@ -541,23 +607,16 @@ export function Chat({
       if (selected && selected !== repo) updateConversation(chatId, { repo: selected, path: '' })
     },
   })
-  const choose = useMutation({
-    mutationKey: ['chat', chatId, 'pick'],
-    mutationFn: () => window.banjang.chooseWorkflow(),
-    onSuccess: (path) => {
-      if (path) updateConversation(chatId, { path })
-    },
-  })
   const { send, dispatch } = useDispatch(api, chatId)
   const start = useMutation({
     mutationKey: ['chat', chatId, 'run'],
     mutationFn: ({ card }: { card: Card; index: number }) =>
-      api.start(path, card.agent, card.task, repo, card.title, card.branch),
+      api.start('', card.agent, card.task, repo, card.title, card.branch, card.reviewer ?? undefined),
     onError: (error, { card, index }) => {
       updateCard(chatId, index, card.id, { dispatchError: error.message })
     },
     onSuccess: ({ id }, { card, index }) => {
-      updateCard(chatId, index, card.id, { runId: id, dispatchError: undefined })
+      updateCard(chatId, index, card.id, { runId: id, reviewer: card.reviewer, dispatchError: undefined })
       patchTurn(chatId, index, { dispatch: 'started', dispatchError: undefined })
       void cache.invalidateQueries({ queryKey: ['runs'] })
     },
@@ -572,10 +631,10 @@ export function Chat({
   const unanswered = messages.at(-1)?.role === 'user'
   const picking = useIsMutating({ mutationKey: ['chat', chatId, 'pick'] }) > 0
   const choosingFolder = useIsMutating({ mutationKey: ['chat', chatId, 'pick', 'folder'] }) > 0
-  const cannotStart = starting || picking || !repo
+  const reviewerUnavailable = !!reviewer && !available(reviewer)
+  const cannotStart = starting || picking || !repo || reviewerUnavailable
   function sendBlockReason() {
     if (choosingFolder) return '폴더를 선택하고 있습니다.'
-    if (picking) return '순서표를 선택하고 있습니다.'
     if (sending) return names.lead + ' 답변을 기다리고 있습니다.'
     if (status.isPending || status.isFetching) return names.lead + ' 로그인을 확인하고 있습니다.'
     if (!available(lead)) return '구독으로 로그인한 ' + names.lead + ' AI를 선택하세요.'
@@ -603,23 +662,9 @@ export function Chat({
     </Button>
   )
   const settings = (error?: string) =>
-    repo && !path && error?.includes('테스트 명령을 먼저 정해 주세요.') ? (
+    repo && error?.includes('테스트 명령을 먼저 정해 주세요.') ? (
       <ProjectTestButton key={repo} api={api} repo={repo} inline />
     ) : null
-  const workflowButton = (
-    <Button
-      variant="outline"
-      size="sm"
-      title={path || undefined}
-      disabled={starting || picking || sending}
-      onClick={() => choose.mutate()}
-    >
-      <FileText />
-      <span>{path ? '순서표 바꾸기' : '순서표 고르기'}</span>
-      {path && <span className="max-w-40 truncate">{path.split(/[\\/]/).pop()}</span>}
-    </Button>
-  )
-  const hasPendingCards = messages.some((turn) => turn.cards.some((card) => !card.runId))
   useEffect(() => {
     if (visible && log.current) {
       log.current.scrollTop = !wasVisible.current && savedScroll.current !== null
@@ -726,7 +771,7 @@ export function Chat({
                   }
                 >
                   <p className="sr-only">{role === 'user' ? '사용자' : names.lead}</p>
-                  <p className="whitespace-pre-wrap break-words">{text}</p>
+                  <p className="whitespace-pre-wrap break-words">{messageBody(text, openWeb)}</p>
                   {kind === 'report' && source !== undefined && messages[source]?.cards.map(({ runId }) =>
                     runId && (!messages[index].reportRun || messages[index].reportRun === runId) &&
                     !messages.slice(index + 1).some(turn => turn.reportRun === runId) &&
@@ -736,17 +781,14 @@ export function Chat({
                 {role === 'assistant' && (
                   <Attachments chatId={chatId} text={text} files={files} />
                 )}
-                {cards.some((card) => !card.runId) && (
-                  <div className="flex flex-wrap items-center gap-2 text-sm">
-                    {!auto && stage !== 'starting' && <p className="w-full">내용을 확인하고 시작해 주세요.</p>}
-                    {workflowButton}
-                  </div>
+                {!auto && stage !== 'starting' && cards.some((card) => !card.runId) && (
+                  <p className="text-sm">내용을 확인하고 시작해 주세요.</p>
                 )}
                 {(dispatchError || (stage === 'starting' && !starting)) && (
                   <div role="alert" className="flex flex-wrap items-center gap-2 text-failure">
                     {dispatchError ?? '접수 결과를 확인할 수 없습니다. 실행 목록을 먼저 확인하세요.'}
                     {settings(dispatchError)}
-                    <Button size="sm" disabled={cannotStart || cards.some((c) => !c.runId && !c.task.trim())}
+                    <Button size="sm" disabled={cannotStart || cards.some((c) => !c.runId && (!c.task.trim() || !available(c.agent)))}
                       onClick={() => dispatch(index, cards.filter((card) => !card.runId))}>
                       다시 맡기기
                     </Button>
@@ -771,6 +813,7 @@ export function Chat({
                 {!!cards.length && (
                   <div className="divide-y rounded-xl border bg-panel">
                     {cards.map((card) => {
+                      const selectedReviewer = card.runId ? card.reviewer : reviewer
                       const locked =
                         !!card.runId ||
                         pendingRuns.some((run) =>
@@ -811,7 +854,7 @@ export function Chat({
                                 locked || cannotStart || !card.task.trim() || !available(card.agent)
                               }
                               onClick={() => {
-                                start.mutate({ index, card })
+                                start.mutate({ index, card: { ...card, reviewer } })
                               }}
                             >
                               {card.runId ? '시작됨' : locked ? '시작 중…' : '시작'}
@@ -824,13 +867,14 @@ export function Chat({
                               </>
                             )}
                           </div>
+                          <ReviewerLabel reviewer={selectedReviewer} />
                           {!locked && card.dispatchError && !dispatchError && (
                             <div role="alert" className="text-failure">
                               {card.dispatchError}
                               {settings(card.dispatchError)}
                               {card.dispatchError.includes('테스트 명령을 먼저 정해 주세요.') && (
                                 <Button size="sm" disabled={cannotStart || !card.task.trim() || !available(card.agent)}
-                                  onClick={() => start.mutate({ index, card })}>
+                                  onClick={() => start.mutate({ index, card: { ...card, reviewer } })}>
                                   다시 맡기기
                                 </Button>
                               )}
@@ -912,7 +956,7 @@ export function Chat({
                 ))}
               </div>
               <AgentSettings api={api} disabled={sending}
-                login={!status.isPending && (!available(lead) || !available(worker))} />
+                login={!status.isPending && (!available(lead) || !available(worker) || reviewerUnavailable)} />
               <Button
                 aria-label="전송"
                 title="전송"
@@ -931,10 +975,8 @@ export function Chat({
               {reason ? <span role="status">{reason}</span> : auto ? autoHelp : askHelp}
             </p>
             {folderButton}
-            {repo && !path && <ProjectTestButton key={repo} api={api} repo={repo} />}
+            {repo && <ProjectTestButton key={repo} api={api} repo={repo} />}
             {!repo && <span>폴더 없이 일반 대화 중, 작업을 맡기려면 폴더를 고르세요</span>}
-            {repo && !hasPendingCards && workflowButton}
-            {choose.error && <span role="alert">순서표를 열 수 없습니다. 다시 선택하세요.</span>}
             {folder.error && <span role="alert">폴더를 열 수 없습니다. 다시 선택하세요.</span>}
           </div>
         </div>

@@ -1,6 +1,14 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { Bridge } from '../shared'
+import type { Bridge, WebState } from '../shared'
 contextBridge.exposeInMainWorld('banjang', {
+  openWeb: url => ipcRenderer.invoke('web:open', url),
+  webAction: action => ipcRenderer.invoke('web:action', action),
+  webBounds: bounds => ipcRenderer.invoke('web:bounds', bounds),
+  onWebState: receive => {
+    const listener = (_event: unknown, state: WebState) => receive(state)
+    ipcRenderer.on('web:state', listener)
+    return () => { ipcRenderer.removeListener('web:state', listener) }
+  },
   notify: (notice) => ipcRenderer.invoke('task:notify', notice),
   onOpenChat: (open) => {
     const listener = (_event: unknown, id: string) => open(id)

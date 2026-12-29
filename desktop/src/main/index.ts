@@ -1,5 +1,7 @@
+import { registerWebView } from './webView'
 import {
   app,
+  nativeImage,
   nativeTheme,
   BrowserWindow,
   dialog,
@@ -57,6 +59,14 @@ if (app.isPackaged && primary) {
 if (primary) void app
   .whenReady()
   .then(async () => {
+    if (!app.isPackaged && app.dock) {
+      try {
+        const icon = nativeImage.createFromPath(join(__dirname, '../../resources/icon.png'))
+        if (!icon.isEmpty()) app.dock.setIcon(icon)
+      } catch {
+        // 개발용 아이콘을 적용하지 못해도 기본 아이콘으로 실행합니다.
+      }
+    }
     let cwd: string
     try {
       cwd = engineDirectory(app.isPackaged, process.resourcesPath, process.env.BANJANG_ENGINE_DIR)
@@ -152,16 +162,23 @@ if (primary) void app
       })
       if (!selection.canceled && selection.filePath) await writeFile(selection.filePath, svg)
     })
+    let enginePort: number | undefined
+    registerWebView(win, verify, () => enginePort)
     engine = start()
     ipcMain.handle('engine:connection', async (e) => {
       verify(e)
       if (quitting) throw new Error('앱을 종료하고 있습니다.')
       const current = (engine ??= start())
       try {
-        return await current.connection()
+        const connection = await current.connection()
+        if (current === engine) enginePort = connection.port
+        return connection
       } catch (error) {
         await current.stop()
-        if (engine === current) engine = undefined
+        if (engine === current) {
+          enginePort = undefined
+          engine = undefined
+        }
         throw error
       }
     })

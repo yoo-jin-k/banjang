@@ -59,7 +59,7 @@ export type ChatReply = { context: ContextUsage; workspace: string; files: ChatF
 export type PlanRequest = {
   workflow_path?: string
   repo?: string
-  tasks: (ProposedTask & { agent: AgentChoice })[]
+  tasks: (ProposedTask & { agent: AgentChoice; reviewer?: AgentChoice })[]
 }
 export type TestCommands = { command: string | null; setup: string | null }
 export type ProjectTests = TestCommands & {
@@ -123,8 +123,8 @@ export function createApi({ port, token }: Connection) {
     compact: (body: ChatRequest) => request<{ summary: string; context: ContextUsage }>('/chat/compact', body),
     chat: (body: ChatRequest) => request<ChatReply>('/chat', body),
     startPlan: (body: PlanRequest) => request<PlanStarted>('/plans', body),
-    start: (path: string, agent?: AgentChoice, task?: string, repo?: string, title?: string | null, branch?: string | null) =>
-      request<Result>('/runs', { workflow_path: path || undefined, agent, task, repo, title, branch }),
+    start: (path: string, agent?: AgentChoice, task?: string, repo?: string, title?: string | null, branch?: string | null, reviewer?: AgentChoice) =>
+      request<Result>('/runs', { workflow_path: path || undefined, agent, task, repo, title, branch, reviewer }),
     action: (id: string, action: Action, reason?: string) =>
       request<Result>(route(id) + '/' + action, action === 'reject' ? { reason } : action === 'discard' ? null : {}),
   }

@@ -7,7 +7,7 @@ import { Bot, Files, GitCompare, ListChecks, PanelRight, RefreshCw } from 'lucid
 import { Button } from './components/ui/button'
 import { activeConversation, useChat, type Card } from './chatStore'
 import { dependencies, type Api, type Run } from './api'
-import { Badge, RelativeTime, workflowAgent } from './RunInfo'
+import { Badge, RelativeTime, ReviewerLabel, workflowAgent } from './RunInfo'
 import { Checks } from './Checks'
 
 const scopes = ['이 대화', '프로젝트', '전체'] as const
@@ -146,6 +146,7 @@ function AgentCard({ api, run, card, active, open }: {
         <RelativeTime value={run.created_at} />
         <span className="truncate">{agent ? agent.model ?? '기본 모델' : ''}</span>
       </span>
+      <ReviewerLabel reviewer={card?.reviewer} />
     </button>
   )
 }

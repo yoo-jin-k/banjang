@@ -7,7 +7,20 @@ export interface Connection {
 export type Theme = 'light' | 'dark'
 export type TaskNotice = { run_id: string; title: string; body: string }
 export type ChatNotice = { chat_id: string; title: string; body: string }
+export type WebBounds = { x: number; y: number; width: number; height: number }
+export type WebAction = 'back' | 'forward' | 'reload' | 'external' | 'close'
+export type WebState = {
+  url: string
+  back: boolean
+  forward: boolean
+  loading: boolean
+  failure?: 'connection' | 'page' | 'crash'
+}
 export interface Bridge {
+  openWeb: (url: string) => Promise<void>
+  webAction: (action: WebAction) => Promise<void>
+  webBounds: (bounds: WebBounds | null) => Promise<void>
+  onWebState: (receive: (state: WebState) => void) => () => void
   notify: (notice: TaskNotice | ChatNotice) => Promise<void>
   onOpenChat: (open: (id: string) => void) => () => void
   onOpenRun: (open: (id: string) => void) => () => void

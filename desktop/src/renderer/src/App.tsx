@@ -1,3 +1,4 @@
+import { WebPanel } from './WebPanel'
 import { createNotifier, taskName } from './notifications'
 import { useNames } from './names'
 import { Revision, useRevision } from './Revision'
@@ -299,7 +300,6 @@ function Decisions({
   return (
     <div className="max-w-1/2 min-w-0">
       {waiting && <NextTaskNotice api={api} id={id} />}
-      {!command.isPending && <MergeAlert detail={detail} showPath />}
       <div className="flex flex-wrap gap-2 justify-end">
         {waiting ? (
           <>
@@ -385,6 +385,7 @@ function Decisions({
           </>
           : <StopButton api={api} id={id} detail={detail} />}
       </div>
+      {!command.isPending && <MergeAlert detail={detail} showPath />}
       {command.isPending && (
         <p role="status" className="text-muted text-right">
           {command.variables === 'approve' ? '병합 전 테스트 및 병합 중…' : '요청 처리 중…'}
@@ -531,6 +532,8 @@ export function Workspace({ api }: { api: Api }) {
     return () => window.removeEventListener('resize', resize)
   }, [settings])
   const { messages, id: chatId, repo } = useChat(activeConversation)
+  const [web, setWeb] = useState<{ chatId: string; url: string }>()
+  if (web && web.chatId !== chatId) setWeb(undefined)
   const [selection, setSelection] = useState<{ chatId: string; scope: Scope }>()
   if (selection && selection.chatId !== chatId) setSelection(undefined)
   const scope = selection?.scope ?? (messages.some(turn => turn.cards.some(card => card.runId)) ? '이 대화' : '전체')
@@ -613,13 +616,16 @@ export function Workspace({ api }: { api: Api }) {
   const byId = new Map(runs.map((run) => [run.id, run]))
   const available = width - 48 - (collapsed ? 0 : 268)
   const center = available - (panel && width > 1200 ? 320 : 0)
+  function showPreview(pair: boolean) {
+    setFileFirst(true)
+    if (width <= 1200 || (pair && center < 840 && available >= 840)) setPanel(false)
+  }
   const browser = useBrowser(api, runs, chatId, repo, inChat ? undefined : current,
     panel && !settings, kind => {
-      setFileFirst(true)
-      if (width < 1200 || (inChat && kind === 'file' && center < 840 && available >= 840))
-        setPanel(false)
+      setWeb(undefined)
+      showPreview(inChat && kind === 'file')
     })
-  const paired = inChat && browser.opened?.kind === 'file'
+  const paired = inChat && (!!web || browser.opened?.kind === 'file')
   const compact = paired && center < 840
   const chat = inChat && (!browser.opened || paired)
   const chatVisible = chat && !(compact && fileFirst)
@@ -697,7 +703,7 @@ export function Workspace({ api }: { api: Api }) {
               <Button size="sm" variant="outline" aria-pressed={!fileFirst}
                 onClick={() => setFileFirst(false)}>대화</Button>
               <Button size="sm" variant="outline" aria-pressed={fileFirst}
-                onClick={() => setFileFirst(true)}>파일</Button>
+                onClick={() => setFileFirst(true)}>{web ? '웹' : '파일'}</Button>
             </div>}
             {!settings && !panel && <Button size="icon" variant="ghost" aria-expanded={false}
               aria-label="작업 패널 열기" onClick={() => setPanel(true)}><PanelRight /></Button>}
@@ -712,6 +718,11 @@ export function Workspace({ api }: { api: Api }) {
                 api={api}
                 visible={chatVisible}
                 fileOpen={paired}
+                openWeb={url => {
+                  browser.close()
+                  setWeb({ chatId, url })
+                  showPreview(true)
+                }}
                 actions={chatActions}
                 show={() => {
                   setSearch('')
@@ -724,6 +735,11 @@ export function Workspace({ api }: { api: Api }) {
                 view={view}
               />
             </div>
+            {web && <WebPanel request={web} visible={inChat && (!compact || fileFirst)}
+              close={() => {
+                setWeb(undefined)
+                queueMicrotask(() => draftInput.current?.focus())
+              }} />}
             {browser.opened && (
               <div hidden={compact && !fileFirst}
                 className="flex flex-col flex-1 min-h-0 min-w-0">

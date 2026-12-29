@@ -3,7 +3,7 @@ import { createJSONStorage, persist } from 'zustand/middleware'
 import { type ProposedTask, chatIdPattern, validChatPath } from '../../shared'
 import type { AgentChoice, ChatMessage, ChatFile, ContextUsage } from './api'
 
-export type Card = ProposedTask & { agent: AgentChoice; runId?: string; reportedSeq?: number; dispatchError?: string }
+export type Card = ProposedTask & { agent: AgentChoice; reviewer?: AgentChoice | null; runId?: string; reportedSeq?: number; dispatchError?: string }
 export type Turn = ChatMessage & {
   cards: Card[]
   files?: ChatFile[]
@@ -20,6 +20,7 @@ type Content = {
   summary?: string
   context?: ContextUsage
   worker: AgentChoice
+  reviewer: AgentChoice | null
   auto: boolean
   repo: string
   path: string
@@ -52,11 +53,11 @@ function conversationTitle(messages: Turn[], value: unknown) {
 }
 
 function createConversation({
-  worker = defaultAgent, auto = false, repo = '', path = '', lead = defaultAgent, messages = [],
+  worker = defaultAgent, reviewer = null, auto = false, repo = '', path = '', lead = defaultAgent, messages = [],
 }: Partial<Content> = {}): Conversation {
   const now = new Date().toISOString()
   return {
-    contextStart: 0, worker, auto, repo, path, lead, messages, id: crypto.randomUUID(),
+    contextStart: 0, worker, reviewer, auto, repo, path, lead, messages, id: crypto.randomUUID(),
     title: titleOf(messages), createdAt: now, updatedAt: now,
   }
 }
@@ -127,6 +128,7 @@ function restore(value: unknown): Content | null {
           typeof card.task === 'string' &&
           card.task.length <= 4000 &&
           validAgent(card.agent) &&
+          (card.reviewer == null || validAgent(card.reviewer)) &&
           (card.dispatchError === undefined || typeof card.dispatchError === 'string') &&
           (card.runId === undefined || (typeof card.runId === 'string' && !!card.runId.trim())),
       ) && validOrder(turn.cards),
@@ -143,6 +145,7 @@ function restore(value: unknown): Content | null {
     summary: start && typeof summary === 'string' ? Array.from(summary).slice(0, 8000).join('') : undefined,
     context: validContext ? context : undefined,
     repo, path, lead,
+    reviewer: data.reviewer && validAgent(data.reviewer) ? data.reviewer : null,
     worker: validAgent(data.worker) ? data.worker : defaultAgent,
     auto: data.auto !== false,
     messages: messages.map((turn) => {

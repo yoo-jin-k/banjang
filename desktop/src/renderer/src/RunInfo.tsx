@@ -167,6 +167,13 @@ export function useNow(ms: number) {
   }, [ms])
   return now
 }
+export function ReviewerLabel({ reviewer }: { reviewer?: AgentChoice | null }) {
+  if (!reviewer) return null
+  return <span className="block text-xs text-muted break-all">
+    검토: {reviewer.kind === 'codex' ? 'Codex' : 'Claude'} {reviewer.model ?? '기본 모델'}
+  </span>
+}
+
 export function workflowAgent(events: Detail['events']) {
   const workflow = events.find((event) =>
     ['workflow_loaded', 'worktree_created'].includes(event.type),
