@@ -8,6 +8,7 @@ import type { Api, Run } from './api'
 import { runDetailQuery } from './runDetailQuery'
 import { ProjectDialog } from './ProjectDialog'
 import { RelativeTime } from './RunInfo'
+import helmet from './helmet.svg'
 
 function Activity({ api, item, runs }: { api: Api; item: Conversation; runs: Map<string, Run> }) {
   const cards = item.messages.flatMap(turn => turn.cards).filter(card => card.runId)
@@ -151,7 +152,11 @@ export function Projects({ ref, api, runs, visible, show, collapse, collapsed, s
   return (
     <aside hidden={collapsed} className={collapsed ? 'hidden' : 'flex flex-col w-[268px] shrink-0 border-r px-3'}>
       <div className="flex items-center justify-between h-12 shrink-0 pl-2">
-        <strong className="text-base font-heading">반장</strong>{collapse}
+        <strong className="flex items-center gap-2 text-base font-heading">
+          <img src={helmet} width={22} height={22} alt="" aria-hidden="true" />
+          반장
+        </strong>
+        {collapse}
       </div>
       <label className="flex shrink-0 items-center gap-2 rounded-full bg-panel border focus-within:border-primary px-3 h-9 text-muted">
         <Search size={15} />

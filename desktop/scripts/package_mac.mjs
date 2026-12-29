@@ -78,7 +78,8 @@ async function build(dir, identity) {
   const read = path => JSON.parse(readFileSync(join(desktop, path), 'utf8'))
   const { version, main } = read('package.json')
   const electronVersion = read('node_modules/electron/package.json').version
-  for (const file of [main, 'out/preload/index.js', 'out/renderer/index.html'])
+  const icon = 'resources/icon.icns'
+  for (const file of [main, 'out/preload/index.js', 'out/renderer/index.html', icon])
     if (!statSync(join(desktop, file)).isFile()) throw new Error()
   // 설치본의 기본 사용자 데이터 경로를 개발 앱과 분리합니다.
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'banjang', productName: name, version, main }))
@@ -89,6 +90,7 @@ async function build(dir, identity) {
   })
   stage = '앱 패키징'
   const [output] = await packager({
+    icon: join(desktop, icon),
     dir, out: join(desktop, 'dist'), platform: 'darwin', arch: 'arm64',
     name, appBundleId: id, electronVersion, overwrite: true, prune: false, quiet: true,
   })
