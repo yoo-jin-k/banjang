@@ -310,8 +310,25 @@ def chat_body(tmp_path, monkeypatch):
 def test_chat(client, chat_body, monkeypatch):
     from banjang.adapters import codex
     from banjang.adapters.base import AgentResult, AgentStatus
+    from banjang.brief import render_brief
 
-    data = {"reply": "답변", "tasks": [{"id": "one", "task": "작업"}]}
+    brief = {
+        "requirement": "도움말 추가",
+        "reason": "사용법 안내",
+        "steps": ["예시 작성"],
+        "files": ["README.md"],
+        "references": ["없음"],
+        "forbidden": ["코드 변경"],
+        "done": ["실행 예시가 보인다."],
+        "test_files": ["없음"],
+        "test_cases": ["예시 표시"],
+        "docs": ["README.md"],
+    }
+    task = {"id": "one", "title": "작업", "brief": brief, "depends_on": []}
+    data = {"reply": "답변", "tasks": [task]}
+    expected = {"id": "one", "title": "작업", "branch": None, "depends_on": []}
+    expected["skills"] = []
+    expected["task"] = render_brief("작업", brief)[0]
     monkeypatch.setattr(
         codex,
         "run_agent",
@@ -322,7 +339,8 @@ def test_chat(client, chat_body, monkeypatch):
     workspace = Path(chat_body["repo"]).resolve() / "chats" / chat_body["chat_id"]
     assert client.post("/api/chat", json=chat_body).json() == {
         **data,
-        "tasks": [dict(data["tasks"][0], title=None, branch=None, depends_on=[])],
+        "tasks": [expected],
+        "interview": None,
         "context": {"used": 42, "window": 100, "source": "reported"},
         "files": [],
         "workspace": str(workspace),
@@ -356,7 +374,8 @@ def test_chat_without_folder(client, chat_body, monkeypatch):
         folders.append(cwd)
         if len(folders) == 2:
             raise OSError("실행 실패")
-        data = {"reply": "답변", "tasks": [{"id": "one", "task": "작업"}]}
+        task = {"id": "one", "title": "작업", "brief": {}, "depends_on": []}
+        data = {"reply": "답변", "tasks": [task]}
         return AgentResult(AgentStatus.SUCCESS, json.dumps(data))
 
     monkeypatch.setattr(billing, "check_auth", authenticated)
@@ -617,3 +636,47 @@ def test_start_reviewer_preflight(client, flow, monkeypatch):
         e["payload"]["workflow"] for e in events if e["type"] == "workflow_loaded"
     )
     assert workflow["review"] == {"kind": "agent", "agent": body["reviewer"]}
+
+
+@pytest.mark.parametrize(
+    "endpoint, folder, count",
+    [("/api/chat", True, 1), ("/api/chat", False, 0), ("/api/chat/compact", True, 0)],
+)
+def test_chat_catalog(client, chat_body, monkeypatch, endpoint, folder, count):
+    from banjang.adapters.base import AgentResult, AgentStatus
+
+    chat_body["templates"] = [
+        {"name": "저장 양식", "when": "저장 기능", "body": "저장 위치를 채우세요"}
+    ]
+    chat_body["skills"] = [{"name": "저장 도우미", "when": "파일 작성"}]
+    chat_body["instructions"] = [
+        {"kind": "skill", "name": "계획", "body": "단계별 계획 지침"}
+    ]
+    if not folder:
+        del chat_body["repo"]
+        from banjang.billing import AuthCheck
+
+        def authenticated(agent):
+            return AuthCheck(agent=agent, method="subscription", detail="테스트")
+
+        monkeypatch.setattr("banjang.billing.check_auth", authenticated)
+
+    def invoke(prompt, **kwargs):
+        values = (
+            "저장 양식",
+            "저장 기능",
+            "저장 위치를 채우세요",
+            "저장 도우미",
+            "파일 작성",
+        )
+        for value in values:
+            assert prompt.count(value) == count
+        if count:
+            priority = prompt.index("JSON 응답 형식과 파일 권한")
+            assert priority < prompt.index("저장 양식")
+            assert prompt.index("단계별 계획 지침") < prompt.index("저장 도우미")
+            assert prompt.index("저장 도우미") < prompt.index("사용자: 도와주세요")
+        return AgentResult(AgentStatus.SUCCESS, "답변")
+
+    monkeypatch.setattr("banjang.adapters.codex.run_agent", invoke)
+    assert client.post(endpoint, json=chat_body).status_code == 200

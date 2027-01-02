@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -12,7 +12,7 @@ from pydantic import (
 
 from ..billing import AgentName, Status
 from ..state import RunState
-from ..workflow import AgentChoice, TaskBranch, TaskTitle
+from ..workflow import AgentChoice, Instructions, TaskBranch, TaskTitle, Text
 
 
 class Message(BaseModel):
@@ -49,6 +49,7 @@ class RunSource(Message):
 
 
 class StartRequest(RunSource):
+    instructions: Instructions = Field(default_factory=list)
     reviewer: AgentChoice | None = None
     title: TaskTitle = None
     branch: TaskBranch = None
@@ -64,7 +65,23 @@ class ChatMessage(Message):
 CHAT_ID = r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
 
 
+SkillName = Annotated[Text, Field(max_length=40)]
+MAX_TASK_SKILLS = 3
+
+
+class WorkerSkill(Message):
+    name: SkillName
+    when: Text = Field(max_length=200)
+
+
+class WorkTemplate(WorkerSkill):
+    body: Text = Field(max_length=2000)
+
+
 class ChatRequest(Message):
+    templates: list[WorkTemplate] = Field(default_factory=list, max_length=20)
+    skills: list[WorkerSkill] = Field(default_factory=list, max_length=20)
+    instructions: Instructions = Field(default_factory=list)
     chat_id: str = Field(pattern=CHAT_ID)
     repo: str | None = None
     lead: AgentChoice
@@ -84,6 +101,18 @@ class ProposedTask(Message):
     branch: TaskBranch = None
     task: str = Field(pattern=r"\S", max_length=4000)
     depends_on: list[str] = Field(default_factory=list)
+    skills: list[SkillName] = Field(
+        default_factory=list,
+        max_length=MAX_TASK_SKILLS,
+        json_schema_extra={"uniqueItems": True},
+    )
+
+    @field_validator("skills")
+    @classmethod
+    def distinct_skills(cls, values: list[str]) -> list[str]:
+        if len(set(values)) != len(values):
+            raise ValueError("스킬이 중복됩니다.")
+        return values
 
     @field_validator("depends_on")
     @classmethod
@@ -94,6 +123,7 @@ class ProposedTask(Message):
 
 
 class PlanTask(ProposedTask):
+    instructions: Instructions = Field(default_factory=list)
     reviewer: AgentChoice | None = None
     agent: AgentChoice
 
@@ -111,7 +141,23 @@ class PlanStarted(Message):
     runs: list[PlanRun]
 
 
+InterviewText = Annotated[Text, Field(max_length=500)]
+
+
+class InterviewQuestion(Message):
+    text: InterviewText
+    suggestion: InterviewText
+
+
+class Interview(Message):
+    understood: Text = Field(max_length=1000)
+    todo: list[InterviewText] = Field(max_length=10)
+    questions: list[InterviewQuestion] = Field(max_length=3)
+    assumptions: list[InterviewText] = Field(max_length=8)
+
+
 class LeadProposal(Message):
+    interview: Interview | None = None
     reply: str
     tasks: list[ProposedTask] = Field(max_length=5)
 

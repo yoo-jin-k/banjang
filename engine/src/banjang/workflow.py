@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 import yaml
 from pydantic import (
+    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -90,7 +91,41 @@ class Limits(Settings):
     run_timeout_seconds: Seconds = 1800
 
 
+class Instruction(Settings):
+    kind: Literal["guide", "skill"]
+    name: Text = Field(max_length=40)
+    body: Text = Field(max_length=6000)
+
+    @field_validator("name", "body")
+    @classmethod
+    def check_text(cls, value: str, info):
+        if "\0" in value or (
+            info.field_name == "name" and value.splitlines() != [value]
+        ):
+            raise ValueError("지침 이름과 내용을 확인해 주세요.")
+        return value
+
+
+def check_total(items: list[Instruction]) -> list[Instruction]:
+    if sum(len(item.body) for item in items) > 30000:
+        raise ValueError("지침 내용 합계는 30000자까지 가능합니다.")
+    return items
+
+
+Instructions = Annotated[
+    list[Instruction], Field(max_length=30), AfterValidator(check_total)
+]
+
+
+def instruction_text(items: list[Instruction], priority: str) -> str:
+    if not items:
+        return ""
+    entries = "\n\n".join(f"[{item.name}]\n{item.body}" for item in items)
+    return f"\n\n사용자가 정한 지침입니다. {priority}\n{entries}\n\n"
+
+
 class Workflow(Settings):
+    instructions: Instructions = Field(default_factory=list)
     name: Text
     repo: Path
     base: Text = Field(default="HEAD", pattern="^[^-]")

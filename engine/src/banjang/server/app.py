@@ -407,7 +407,11 @@ def create_app(
                         else None
                     )
                 workflow = Workflow(
-                    name="대화 작업", repo=repo, task=body.task, tests=settings[repo]
+                    name="대화 작업",
+                    repo=repo,
+                    task=body.task,
+                    tests=settings[repo],
+                    instructions=body.instructions,
                 )
             else:
                 workflow = load_workflow(Path(body.workflow_path))
@@ -453,7 +457,15 @@ def create_app(
         check_subscription(body.lead.kind, repo)
         try:
             workspace = lead.chat_workspace(path, body.chat_id)
-            return lead.propose(repo, body.lead, body.messages, workspace=workspace)
+            return lead.propose(
+                repo,
+                body.lead,
+                body.messages,
+                workspace=workspace,
+                instructions=body.instructions,
+                templates=body.templates,
+                skills=body.skills,
+            )
         except lead.LeadError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -479,6 +491,7 @@ def create_app(
                     workflow_path=body.workflow_path,
                     repo=body.repo,
                     task=item.task,
+                    instructions=item.instructions,
                     title=item.title,
                     branch=item.branch or normalize_branch(f"feature/{item.id}"),
                     agent=item.agent,

@@ -32,7 +32,7 @@ from .runner import CommandResult, run_command
 from .state import RunState, is_terminal
 from .store import EventStore
 from .tools import with_search_path
-from .workflow import Workflow
+from .workflow import Workflow, instruction_text
 
 _worktree_locks: dict[Path, Lock] = {}
 _registry_lock = Lock()
@@ -455,6 +455,11 @@ def build_steps(
         choice = (workflow.review.agent or agent) if read_only else agent
         adapter = codex if choice.kind == "codex" else claude
         options = {"check_running": check_running} if check_running else {}
+        if not read_only:
+            prompt += instruction_text(
+                workflow.instructions,
+                "작업 지시나 아래 엔진 안내와 충돌하면 작업 지시와 엔진 안내를 우선하세요.",
+            )
         if not read_only and tests:
             if failed := prepare(before_agent=True):
                 reason = failed.error or tail(f"{failed.stdout}\n{failed.stderr}", 450)

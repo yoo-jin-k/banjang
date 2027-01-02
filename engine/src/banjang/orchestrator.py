@@ -15,6 +15,14 @@ from .state import RunState, is_terminal, transition
 from .store import EventStore
 
 RUN_TIMEOUT = "실행 시간 초과"
+SUMMARY_LIMIT = 4000
+OMISSION = "…(뒷부분 생략)"
+
+
+def _short_summary(text: str) -> str:
+    if len(text) <= SUMMARY_LIMIT:
+        return text
+    return text[: SUMMARY_LIMIT - len(OMISSION)] + OMISSION
 
 
 @dataclass(frozen=True)
@@ -142,7 +150,9 @@ class Orchestrator:
                 ):
                     target, reason = RunState.FAILED, error
                 step.update(self.steps.cost)
-                batch.append(("step_finished", {**step, "summary": reason[:500]}))
+                batch.append(
+                    ("step_finished", {**step, "summary": _short_summary(reason)})
+                )
             if state is RunState.REVIEWING and error:
                 review = "unfinished"
                 if error == RUN_TIMEOUT:
@@ -189,7 +199,8 @@ class Orchestrator:
             if result.status is AgentStatus.NOT_RUN:
                 return RunState.FAILED, result.summary or "구현 실행 불가"
             # 오류로 끝나도 일부 변경이 남을 수 있어 테스트로 판정합니다.
-            return RunState.TESTING, result.summary[:500] or result.status.value
+            summary = _short_summary(result.summary)
+            return RunState.TESTING, summary or result.status.value
         if snap.state is RunState.TESTING:
             test = self.steps.run_tests()
             if test.error:

@@ -62,6 +62,81 @@
       "title": "ContextUsage",
       "type": "object"
     },
+    "Interview": {
+      "additionalProperties": false,
+      "properties": {
+        "understood": {
+          "maxLength": 1000,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Understood",
+          "type": "string"
+        },
+        "todo": {
+          "items": {
+            "maxLength": 500,
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "maxItems": 10,
+          "title": "Todo",
+          "type": "array"
+        },
+        "questions": {
+          "items": {
+            "$ref": "#/$defs/InterviewQuestion"
+          },
+          "maxItems": 3,
+          "title": "Questions",
+          "type": "array"
+        },
+        "assumptions": {
+          "items": {
+            "maxLength": 500,
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "maxItems": 8,
+          "title": "Assumptions",
+          "type": "array"
+        }
+      },
+      "required": [
+        "understood",
+        "todo",
+        "questions",
+        "assumptions"
+      ],
+      "title": "Interview",
+      "type": "object"
+    },
+    "InterviewQuestion": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "maxLength": 500,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Text",
+          "type": "string"
+        },
+        "suggestion": {
+          "maxLength": 500,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Suggestion",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "suggestion"
+      ],
+      "title": "InterviewQuestion",
+      "type": "object"
+    },
     "ProposedTask": {
       "additionalProperties": false,
       "properties": {
@@ -109,6 +184,18 @@
           },
           "title": "Depends On",
           "type": "array"
+        },
+        "skills": {
+          "items": {
+            "maxLength": 40,
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "maxItems": 3,
+          "title": "Skills",
+          "type": "array",
+          "uniqueItems": true
         }
       },
       "required": [
@@ -121,6 +208,17 @@
   },
   "additionalProperties": false,
   "properties": {
+    "interview": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Interview"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "reply": {
       "title": "Reply",
       "type": "string"

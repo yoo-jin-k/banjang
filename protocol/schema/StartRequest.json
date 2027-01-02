@@ -30,6 +30,40 @@
       ],
       "title": "AgentChoice",
       "type": "object"
+    },
+    "Instruction": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "guide",
+            "skill"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 40,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Name",
+          "type": "string"
+        },
+        "body": {
+          "maxLength": 6000,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Body",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "body"
+      ],
+      "title": "Instruction",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -80,6 +114,14 @@
       ],
       "default": null,
       "title": "Repo"
+    },
+    "instructions": {
+      "items": {
+        "$ref": "#/$defs/Instruction"
+      },
+      "maxItems": 30,
+      "title": "Instructions",
+      "type": "array"
     },
     "reviewer": {
       "anyOf": [

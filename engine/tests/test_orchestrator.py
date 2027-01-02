@@ -256,3 +256,17 @@ def test_review_failure_boundary(store, steps, tmp_path, during, error):
         -1
     ]
     assert change["review"] == "unfinished" and change["reason"] == error
+
+
+@pytest.mark.parametrize("size", [501, 4000, 4001])
+def test_implementation_summary_limit(store, steps, tmp_path, size):
+    text = "🔧" * size
+    steps.implement.return_value = AgentResult(AgentStatus.SUCCESS, text)
+    key = Orchestrator(store, steps).start("작업", tmp_path)
+    events = store.events(key)
+    finished = next(e["payload"] for e in events if e["type"] == "step_finished")
+    change = next(e["payload"] for e in events if e["payload"].get("to") == "testing")
+    marker = "…(뒷부분 생략)"
+    expected = text if size <= 4000 else text[: 4000 - len(marker)] + marker
+    assert finished["summary"] == change["reason"] == expected
+    assert len(expected) == min(size, 4000)

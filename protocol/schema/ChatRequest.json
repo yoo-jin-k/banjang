@@ -55,10 +55,126 @@
       ],
       "title": "ChatMessage",
       "type": "object"
+    },
+    "Instruction": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "guide",
+            "skill"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 40,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Name",
+          "type": "string"
+        },
+        "body": {
+          "maxLength": 6000,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Body",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "body"
+      ],
+      "title": "Instruction",
+      "type": "object"
+    },
+    "WorkTemplate": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "maxLength": 40,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Name",
+          "type": "string"
+        },
+        "when": {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "When",
+          "type": "string"
+        },
+        "body": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Body",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "when",
+        "body"
+      ],
+      "title": "WorkTemplate",
+      "type": "object"
+    },
+    "WorkerSkill": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "maxLength": 40,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Name",
+          "type": "string"
+        },
+        "when": {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "When",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "when"
+      ],
+      "title": "WorkerSkill",
+      "type": "object"
     }
   },
   "additionalProperties": false,
   "properties": {
+    "templates": {
+      "items": {
+        "$ref": "#/$defs/WorkTemplate"
+      },
+      "maxItems": 20,
+      "title": "Templates",
+      "type": "array"
+    },
+    "skills": {
+      "items": {
+        "$ref": "#/$defs/WorkerSkill"
+      },
+      "maxItems": 20,
+      "title": "Skills",
+      "type": "array"
+    },
+    "instructions": {
+      "items": {
+        "$ref": "#/$defs/Instruction"
+      },
+      "maxItems": 30,
+      "title": "Instructions",
+      "type": "array"
+    },
     "chat_id": {
       "pattern": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$",
       "title": "Chat Id",
