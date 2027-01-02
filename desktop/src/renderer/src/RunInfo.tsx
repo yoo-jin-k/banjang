@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useIsMutating, useMutation, useMutationState, useQueryClient } from '@tanstack/react-query'
 import { Pause, RotateCw } from 'lucide-react'
 import { Button } from './components/ui/button'
+import { dependencies } from './api'
 import type { AgentChoice, Api, Detail, Run } from './api'
 
 export const labels = {
@@ -46,7 +47,7 @@ export function StopButton({ api, id, detail }: { api: Api; id: string; detail: 
   })
   if (detail.run.stopped || !['implementing', 'testing', 'reviewing'].includes(detail.state)) return null
   return <>
-    <Button variant="outline" disabled={pending} aria-busy={pending} onClick={() => {
+    <Button size="sm" variant="ghost" disabled={pending} aria-busy={pending} onClick={() => {
       if (!cache.isMutating({ mutationKey: ['stop', id] })) stop.mutate()
     }}>
       <Pause />
@@ -140,6 +141,14 @@ export function ResumeButton({ api, id }: { api: Api; id: string }) {
       {resume.error.message}
     </span>}
   </>
+}
+
+export function runBadgeProps(run: Run, detail?: Detail, ordered = false) {
+  return {
+    stopped: !run.finished_at && (detail?.run.stopped ?? run.stopped),
+    ordered: ordered || !!dependencies(detail).length,
+    state: run.finished_at ? run.status : detail?.state ?? run.status,
+  }
 }
 
 export function Badge({ state, ordered, stopped }: {

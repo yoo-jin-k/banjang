@@ -52,14 +52,15 @@ export function dependencies(detail?: Detail): Dependency[] {
 export type AuthMethod = 'subscription' | 'unknown' | 'api_key' | 'not_logged_in' | 'not_installed'
 export type AgentChoice = { kind: 'claude' | 'codex'; model?: string }
 export type ChatMessage = { role: 'user' | 'assistant'; text: string }
-export type ChatRequest = { chat_id: string; repo?: string; lead: AgentChoice; messages: ChatMessage[] }
+type Instructions = { instructions?: import('./library').Instruction[] }
+export type ChatRequest = Instructions & { templates?: {name:string;when:string;body:string}[]; skills?: {name:string;when:string}[]; chat_id: string; repo?: string; lead: AgentChoice; messages: ChatMessage[] }
 export type ChatFile = { path: string; size: number }
 export type ContextUsage = { used: number | null; window: number | null; source: 'reported' | 'estimated' }
-export type ChatReply = { context: ContextUsage; workspace: string; files: ChatFile[]; warning?: string | null; reply: string; tasks: ProposedTask[] }
+export type ChatReply = { context: ContextUsage; workspace: string; files: ChatFile[]; warning?: string | null; reply: string; interview?: import('./interview').Interview | null; tasks: (ProposedTask & {skills?:string[]})[] }
 export type PlanRequest = {
   workflow_path?: string
   repo?: string
-  tasks: (ProposedTask & { agent: AgentChoice; reviewer?: AgentChoice })[]
+  tasks: (ProposedTask & Instructions & { agent: AgentChoice; reviewer?: AgentChoice })[]
 }
 export type TestCommands = { command: string | null; setup: string | null }
 export type ProjectTests = TestCommands & {
@@ -120,11 +121,12 @@ export function createApi({ port, token }: Connection) {
     revise: (id: string, feedback: string) =>
       request<Result>(route(id) + '/revise', { feedback }),
     diff: (id: string) => request<{ diff: string }>(route(id) + '/diff'),
-    compact: (body: ChatRequest) => request<{ summary: string; context: ContextUsage }>('/chat/compact', body),
+    compact: ({ chat_id, repo, lead, messages }: ChatRequest) =>
+      request<{ summary: string; context: ContextUsage }>('/chat/compact', { chat_id, repo, lead, messages }),
     chat: (body: ChatRequest) => request<ChatReply>('/chat', body),
     startPlan: (body: PlanRequest) => request<PlanStarted>('/plans', body),
-    start: (path: string, agent?: AgentChoice, task?: string, repo?: string, title?: string | null, branch?: string | null, reviewer?: AgentChoice) =>
-      request<Result>('/runs', { workflow_path: path || undefined, agent, task, repo, title, branch, reviewer }),
+    start: (path: string, agent?: AgentChoice, task?: string, repo?: string, title?: string | null, branch?: string | null, reviewer?: AgentChoice, extra?: Instructions) =>
+      request<Result>('/runs', { workflow_path: path || undefined, agent, task, repo, title, branch, reviewer, ...(!path && extra) }),
     action: (id: string, action: Action, reason?: string) =>
       request<Result>(route(id) + '/' + action, action === 'reject' ? { reason } : action === 'discard' ? null : {}),
   }

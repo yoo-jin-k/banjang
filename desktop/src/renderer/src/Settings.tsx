@@ -1,3 +1,4 @@
+import { chooseContextSettings, useContextSettings } from './contextSettings'
 import { chooseNotifications, useNotifications } from './notifications'
 import { defaults, descriptions as roleHelp, roles, saveNames, useNames } from './names'
 import { useEffect, useRef, useState } from 'react'
@@ -7,9 +8,11 @@ import { Button } from './components/ui/button'
 import { chooseTheme, useTheme } from './theme'
 import { useUI } from './store'
 import type { Api, Login } from './api'
+import { useChat } from './chatStore'
+import { ProjectTestButton } from './ProjectTestButton'
 
-const tabs = ['화면', 'AI 연결'] as const
-type Tab = typeof tabs[number]
+const tabs = ['화면', '프로젝트', 'AI 연결'] as const
+export type Tab = typeof tabs[number]
 const descriptions = {
   subscription: ['연결됨', '구독 계정으로 사용 중입니다.', 'text-success'],
   not_logged_in: ['로그인 필요', '구독 계정으로 로그인해 주세요.', 'text-waiting'],
@@ -115,7 +118,7 @@ function RoleNames() {
         <div key={role}>
           <label htmlFor={'name-' + role}>{defaults[role]} 이름</label>
           <input key={names[role]} id={'name-' + role} defaultValue={names[role]}
-            aria-describedby={'help-' + role} className="my-1 h-8 w-full rounded-full border bg-panel px-3"
+            aria-describedby={'help-' + role} className="my-1 h-8 w-full rounded-lg border bg-panel px-3"
             onBlur={event => {
               const input = event.currentTarget
               setError(!saveNames({ ...names, [role]: input.value }))
@@ -152,6 +155,54 @@ function TaskNotifications() {
   )
 }
 
+function ProjectSettings({ api }: { api: Api }) {
+  const projects = useChat(state => state.projects)
+  return (
+    <>
+      <h2 className="font-semibold">테스트 명령</h2>
+      <p className="text-sm text-muted">
+        AI가 일을 끝낼 때마다 이 명령을 실행해, 원래 되던 기능이 망가지지 않았는지 확인해요. 테스트가 없는 프로젝트는 테스트 없이 진행을 고르면 돼요.
+      </p>
+      {!projects.length && <p className="card p-4 text-muted">등록된 프로젝트가 없습니다.</p>}
+      {projects.map(repo => (
+        <section key={repo} aria-label={repo} className="card min-w-0 space-y-2 break-all p-4">
+          <h3 className="font-medium">{repo.split(/[\\/]/).filter(Boolean).at(-1) ?? repo}</h3>
+          <p className="text-xs text-muted">{repo}</p>
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <ProjectTestButton api={api} repo={repo} />
+          </div>
+        </section>
+      ))}
+    </>
+  )
+}
+
+function ContextSettings() {
+  const { auto, percent } = useContextSettings()
+  return (
+    <section aria-label="대화 자동 압축" className="card p-4 space-y-3">
+      <h2 className="font-semibold">대화 자동 압축</h2>
+      <label className="flex items-center gap-2 cursor-pointer">
+        <input type="checkbox" checked={auto}
+          onChange={event => chooseContextSettings({ auto: event.target.checked })} />
+        자동으로 압축하기
+      </label>
+      <div className="flex items-center gap-3">
+        <label htmlFor="context-percent">압축 기준</label>
+        <input id="context-percent" type="range" min={0} max={95} step={5}
+          className="min-w-0 flex-1 cursor-pointer" value={percent} aria-valuetext={percent + '%'}
+          onChange={event => chooseContextSettings({ percent: event.target.valueAsNumber })} />
+        <span className="tabular-nums">{percent}%</span>
+      </div>
+      <p className="text-xs text-muted">0%로 하면 대화가 길어질 때마다 압축해요. 낮을수록 자주 요약해서 사용량이 더 들 수 있어요.</p>
+      <p className="text-sm">{auto
+        ? '대화가 정한 만큼 차면 다음 말을 보낼 때 앞 대화를 요약한 뒤 답해요. 요약할 때 AI 사용량이 조금 들어요.'
+        : '대화가 정한 만큼 차면 입력창 아래 글자가 노란색으로 바뀌어요.'}</p>
+      <p className="text-xs text-muted">기준이 0%보다 높으면 AI가 최대 용량을 알려 줄 때만 자동으로 압축해요.</p>
+    </section>
+  )
+}
+
 export function Settings({ api, tab, select }: { api: Api; tab: Tab | null; select: (tab: Tab) => void }) {
   const theme = useTheme()
   const menu = useRef<HTMLDivElement>(null)
@@ -168,8 +219,10 @@ export function Settings({ api, tab, select }: { api: Api; tab: Tab | null; sele
             onKeyDown={(event) => {
               if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return
               event.preventDefault()
-              select(tabs[1 - index])
-              menu.current?.querySelectorAll('button')[1 - index].focus()
+              const offset = event.key === 'ArrowRight' ? 1 : -1
+              const next = (index + offset + tabs.length) % tabs.length
+              select(tabs[next])
+              menu.current?.querySelectorAll('button')[next].focus()
             }}>{name}</button>
         ))}
       </div>
@@ -190,10 +243,11 @@ export function Settings({ api, tab, select }: { api: Api; tab: Tab | null; sele
               </fieldset>
               <TaskNotifications />
               <RoleNames />
-            </> :
+            </> : tab === '프로젝트' ? <ProjectSettings api={api} /> :
             <>
               <AgentCard progress={claude} api={api} />
               <AgentCard progress={codex} api={api} />
+              <ContextSettings />
             </>}
         </div>
       </div>

@@ -1,12 +1,14 @@
+import { useState } from 'react'
+import type { Card } from './chatStore'
+import { labels, workflowAgent } from './RunInfo'
 import { runDetailQuery } from './runDetailQuery'
 import { useQuery } from '@tanstack/react-query'
 import type { Api, Detail } from './api'
-import { ProjectTestButton } from './ProjectTestButton'
 
 const names = ['테스트', '검토', '승인', '병합 전 테스트', '병합'] as const
 type Name = typeof names[number]
 type Outcome = '못 마침' | '통과' | '실패' | '생략' | '진행 중' | '아직 안 함' | '기록 부족'
-type Result = { status: Outcome; count: number; reason?: string }
+type Result = { status: Outcome; count: number; reason?: string; failures?: string[] }
 
 export function checkResults(detail: Detail) {
   const results = new Map<Name, Result>()
@@ -17,7 +19,9 @@ export function checkResults(detail: Detail) {
   function record(name: Name, status: Outcome, reason?: string) {
     const last = results.get(name)
     const count = (last?.count ?? 0) + (last?.status === '진행 중' || status === '아직 안 함' ? 0 : 1)
-    results.set(name, { status, count, reason })
+    const failures = last?.status === '실패'
+      ? [...(last.failures ?? []), last.count + '회 실패' + (last.reason ? ', ' + last.reason : '')] : last?.failures
+    results.set(name, { status, count, reason, ...(failures && { failures }) })
   }
   function begin(state: unknown) {
     if (state === 'testing') record('테스트', '진행 중')
@@ -36,7 +40,7 @@ export function checkResults(detail: Detail) {
       skip = true
     if (type !== 'state_changed') continue
     const { from, to } = payload
-    const reason = String(payload.reason || '실패 사유가 기록되지 않았습니다.')
+    const reason = String(payload.reason || '')
     if (from === 'testing') {
       skip ||= reason === '테스트 생략'
       record('테스트', to !== 'reviewing' ? '실패' : skip ? '생략' : '통과', reason)
@@ -66,16 +70,14 @@ export function checkResults(detail: Detail) {
   return results
 }
 
-export function Checks({ api, repo, ids }: { api: Api; repo?: string; ids: string[] }) {
+export function Checks({ api, ids, cards }: { api: Api; ids: string[]; cards: Map<string, Card> }) {
   return <>
-    <h2 className="text-sm mb-2">검사</h2>
-    {repo && <ProjectTestButton key={repo} api={api} repo={repo} />}
     {!ids.length && <p className="text-muted mt-3">아직 맡긴 작업이 없습니다.</p>}
-    {ids.map(id => <RunChecks key={id} api={api} id={id} />)}
+    {ids.map(id => <RunChecks card={cards.get(id)} key={id} api={api} id={id} />)}
   </>
 }
 
-function RunChecks({ api, id }: { api: Api; id: string }) {
+function RunChecks({ api, id, card }: { api: Api; id: string; card?: Card }) {
   const query = useQuery({
     ...runDetailQuery(api, id),
     staleTime: Infinity,
@@ -83,25 +85,33 @@ function RunChecks({ api, id }: { api: Api; id: string }) {
   if (query.error) return <button className="border bg-panel px-3 py-1 text-failure hover:bg-raised" onClick={() => void query.refetch()}>{id} 검사 조회 실패, 다시 시도</button>
   if (!query.data) return <p role="status">검사 조회 중…</p>
   const results = checkResults(query.data)
-  return (
-    <section className="card mt-3 p-3">
-      <h3 className="font-semibold truncate mb-3">{query.data.run.task}</h3>
-      {names.map(name => {
+  const { run, state, events } = query.data
+  const agent = card?.agent ?? workflowAgent(events)
+  return <section className="border-b p-4">
+    <div className="flex gap-2 mb-3 items-center">
+      <h3 className="font-semibold truncate">{card?.title || run.task}</h3>
+      <span className="text-muted text-xs">{agent && (agent.kind === 'claude' ? 'Claude' : 'Codex')}</span>
+      <span className="ml-auto shrink-0">{run.stopped ? '멈춤' : labels[state]}</span>
+    </div>
+    {!results.size && state === 'implementing' ? <p>구현이 끝나면 검사합니다</p> :
+      state === 'created' ? <p>아직 시작하지 않았습니다</p> : names.map(name => {
         const result = results.get(name)
-        return <div key={name} className="mb-2">
-          <div className="flex items-center justify-between">
-            <span>{name}</span>
-            <span className={'rounded-full bg-raised px-2 ' +
-              (result?.status === '실패' ? 'text-failure' : result?.status === '통과' ? 'text-success' : 'text-muted')}>
-              {result?.status ?? '아직 안 함'}{result && result.count > 1 && ' (' + result.count + '회)'}
-            </span>
+        return <div key={name} className="grid grid-cols-[6rem_4rem_minmax(0,1fr)_auto] gap-2 mb-2 text-xs">
+          <span>{name}</span>
+          <span className={result?.status === '실패' ? 'text-failure' : result?.status === '통과' ? 'text-success'
+            : result?.status === '진행 중' ? 'text-running' : 'text-muted'}>{result?.status ?? '아직 안 함'}</span>
+          <div className="text-muted">
+            {result?.reason && <Reason text={result.reason} />}
+            {result?.failures?.map(text => <div key={text} className="text-failure"><Reason text={text} /></div>)}
           </div>
-          {(result?.status === '실패' || result?.status === '못 마침') && <details className="text-xs text-muted">
-            <summary>{name} {result.status} 이유</summary>
-            <p className="whitespace-pre-wrap break-all">{result.reason}</p>
-          </details>}
+          <span>{result?.count ? result.count + '회' : ''}</span>
         </div>
       })}
-    </section>
-  )
+  </section>
+}
+
+function Reason({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  return <button className={'block text-left w-full ' + (open ? 'whitespace-pre-wrap break-all' : 'truncate')}
+    aria-expanded={open} onClick={() => setOpen(!open)}>{open ? text : text.split(/\r?\n/)[0]}</button>
 }

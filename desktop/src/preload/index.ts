@@ -1,6 +1,15 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { Bridge, WebState } from '../shared'
 contextBridge.exposeInMainWorld('banjang', {
+  library: {
+    load: legacy => ipcRenderer.invoke('library:load', legacy),
+    save: (items, revision) => ipcRenderer.invoke('library:save', items, revision),
+    list: () => ipcRenderer.invoke('library:list'),
+    preview: name => ipcRenderer.invoke('library:preview', name),
+    folder: () => ipcRenderer.invoke('library:folder'),
+    importFile: () => ipcRenderer.invoke('library:importFile'),
+    exportFile: revision => ipcRenderer.invoke('library:exportFile', revision),
+  },
   openWeb: url => ipcRenderer.invoke('web:open', url),
   webAction: action => ipcRenderer.invoke('web:action', action),
   webBounds: bounds => ipcRenderer.invoke('web:bounds', bounds),

@@ -1,4 +1,16 @@
-import { messageLinks } from '../../webAddress'
+import { AppliedInstructions } from './AppliedInstructions'
+import { requestHistory } from './requestHistory'
+import { readInterview, readSkills } from './interview'
+import { parseOrder } from './workOrder'
+import { InterviewCard } from './InterviewCard'
+import { WorkOrderCard } from './WorkOrderCard'
+import { SkillPicker } from './SkillPicker'
+import { useLibrary, chatGuidance, checkedInstructions, selectGuides } from './library'
+import { TemplateMenu, blank, selectBlank } from './TemplateMenu'
+import { create } from 'zustand'
+import { useContextSettings } from './contextSettings'
+import { ConversationMenu } from './ConversationMenu'
+import { ConversationText } from './ConversationText'
 import { notifyReply } from './notifications'
 import { descriptions, roles, useNames } from './names'
 import { DiscardButton, ResumeButton, ReviewerLabel, StopButton } from './RunInfo'
@@ -7,13 +19,21 @@ import { revisionSeq, runDetailQuery } from './runDetailQuery'
 import { useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { useIsFetching, useIsMutating, useMutationState, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { createPortal } from 'react-dom'
-import { ArrowUp, ChevronDown, Folder, LoaderCircle, Plus } from 'lucide-react'
+import { ArrowUp, ChevronDown, Folder, LoaderCircle } from 'lucide-react'
 import { ProjectTestButton } from './ProjectTestButton'
 import { AgentDialog, useAgentStatus } from './AgentDialog'
 import { inlineSvgLimit } from '../../shared'
-import type { AgentChoice, Api, ChatFile, ChatMessage, Detail, Run } from './api'
-import { defaultAgent, activeConversation, newConversation, updateConversation, type Turn, updateCard, useChat, useStorageWarning, type Card } from './chatStore'
+import type { AgentChoice, Api, ChatFile, Detail, Run } from './api'
+import { drafts, defaultAgent, activeConversation, newConversation, updateConversation, type Conversation, type Turn, updateCard, useChat, useStorageWarning, type Card } from './chatStore'
 import { Button } from './components/ui/button'
+
+function startGuidance(repo:string, card:Card) {
+  if (card.planned) {
+    const {error} = parseOrder(card.task)
+    if (error) throw new Error(error)
+  }
+  return checkedInstructions(selectGuides(repo,'worker',undefined,card.skills))
+}
 
 function Choice({
   api,
@@ -84,8 +104,8 @@ function AgentSettings({ api, login, disabled }: { api: Api; login: boolean; dis
   }
   return (
     <>
-      <Button ref={trigger} size="sm" variant="outline" disabled={disabled} aria-haspopup="dialog"
-        className="max-w-full w-40 h-auto min-h-7 flex-wrap" onClick={() => setOpen(true)}>
+      <Button ref={trigger} size="sm" variant="ghost" disabled={disabled} aria-haspopup="dialog"
+        className="max-w-full h-auto min-h-7 flex-wrap text-xs disabled:bg-transparent" onClick={() => setOpen(true)}>
         AI 설정{login && <span className="text-waiting">구독 로그인 필요</span>}
       </Button>
       {open && (
@@ -99,7 +119,7 @@ function AgentSettings({ api, login, disabled }: { api: Api; login: boolean; dis
           onClick={event => { if (event.target === event.currentTarget) close() }}>
           <div className="space-y-4 p-5">
             <h2>AI 설정</h2>
-            {roles.map(role => (
+            {roles.filter(role => chat.kind !== 'worker' || role !== 'lead').map(role => (
               <div key={role} className="space-y-1">
                 <strong className="break-all">{names[role]}</strong>
                 <p className="text-xs text-muted">{descriptions[role]}</p>
@@ -154,15 +174,60 @@ function conversation(id: string) {
   return useChat.getState().conversations.find((item) => item.id === id)
 }
 
-function requestHistory(current: ReturnType<typeof activeConversation>, turns: Turn[], compact = false) {
-  const { id, repo, lead, summary, contextStart } = current
-  const prefix: ChatMessage[] = summary ? [{ role: 'user', text: '지난 대화 요약: ' + summary }] : []
-  const tail: ChatMessage[] = compact ? [{ role: 'user', text: '여기까지 요약해 주세요.' }] : []
-  const recent = turns.slice(contextStart).slice(-(40 - prefix.length - tail.length))
-  const messages = [...prefix, ...recent, ...tail].map(({ role, text }) => ({
-    role, text: Array.from(text).slice(0, 8000).join(''),
-  }))
-  return { chat_id: id, ...(repo ? { repo } : {}), lead, messages }
+type CompactState = { pending?: boolean; failed?: boolean }
+const useCompactState = create<Record<string, CompactState>>(() => ({}))
+
+function setCompactState(id: string, value?: CompactState) {
+  const next = { ...useCompactState.getState() }
+  if (value) next[id] = value
+  else delete next[id]
+  useCompactState.setState(next, true)
+}
+
+const compactLabel = '앞 대화를 요약하고 있습니다.'
+
+function contextPercent(context: Conversation['context']) {
+  return context?.window && context.used != null ? context.used * 100 / context.window : null
+}
+
+export function shouldCompact(current: Conversation, turns: Turn[]) {
+  const { auto, percent } = useContextSettings.getState()
+  const usage = contextPercent(current.context)
+  if (!auto || current.kind === 'worker' || (percent > 0 && (usage == null || usage < percent))) return false
+  // 사용량에는 읽은 파일도 포함됩니다. 요약이 최대 6000자라 짧은 대화는 줄지 않을 수 있어 반복 압축을 피합니다.
+  const { messages } = requestHistory(current, turns)
+  return messages.slice(current.summary ? 1 : 0, -1)
+    .reduce((sum, message) => sum + [...message.text].length, 0) > 6000
+}
+
+async function tryAutoCompact(api: Api, current: Conversation, turns: Turn[]) {
+  const { id, contextStart, summary } = current
+  const previous = useCompactState.getState()[id]
+  setCompactState(id, { ...previous, pending: true })
+  let result
+  try {
+    result = await api.compact(requestHistory(current, turns.slice(0, -1), true))
+  } catch {
+    // 요약 요청이 실패해도 원래 기록으로 답변을 받을 수 있습니다.
+  }
+  const latest = conversation(id)
+  if (!latest) {
+    setCompactState(id)
+    return
+  }
+  if (!result?.summary?.trim()) {
+    setCompactState(id, { failed: true })
+    return
+  }
+  if (latest.messages.length !== current.messages.length || latest.messages.length !== turns.length ||
+      latest.contextStart !== contextStart || latest.summary !== summary) {
+    setCompactState(id, previous)
+    return
+  }
+
+  setCompactState(id)
+  const patch = { contextStart: turns.length - 1, summary: result.summary, context: result.context }
+  updateConversation(id, patch, true)
 }
 
 function ContextMenu({ api, busy }: { api: Api; busy: boolean }) {
@@ -173,8 +238,10 @@ function ContextMenu({ api, busy }: { api: Api; busy: boolean }) {
   const used = context?.used
   const capacity = context?.window
   const estimated = context?.source === 'estimated'
-  const percent = capacity && used != null ? used * 100 / capacity : null
-  const warning = percent != null && percent >= 80
+  const percent = contextPercent(context)
+  const threshold = useContextSettings(state => state.percent)
+  const failed = useCompactState(state => state[id]?.failed)
+  const warning = percent != null && percent >= threshold
   const count = used == null ? '' : used >= 1000 ? Math.round(used / 100) / 10 + 'k' : String(used)
   const label = percent != null ? Math.round(percent) + '%' : count ? count + ' 토큰' : ''
   const chipLabel = '컨텍스트' + (label && ' ' + (estimated ? '약 ' : '') + label)
@@ -190,6 +257,7 @@ function ContextMenu({ api, busy }: { api: Api; busy: boolean }) {
     onError: () => setOpen(true),
     onSuccess: ({ summary, context }) => {
       if (conversation(id)?.messages.length !== messages.length) return
+      setCompactState(id)
       updateConversation(id, { contextStart: messages.length, summary, context }, true)
       setOpen(false)
     },
@@ -210,13 +278,13 @@ function ContextMenu({ api, busy }: { api: Api; busy: boolean }) {
       if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
     }}>
       <button type="button" aria-label={chipLabel} aria-expanded={open} title={basis} onClick={() => setOpen(!open)}
-        className={'flex items-center gap-2 rounded-full border bg-panel hover:bg-raised px-3 py-1 text-xs ' +
+        className={'flex items-center gap-2 rounded-lg hover:bg-raised px-2 h-7 text-xs ' +
           (warning ? 'text-waiting border-muted' : 'text-muted')}>
         {chipLabel}
-        {percent != null && <progress className="w-10 h-1 accent-primary" max={100} value={Math.min(100, percent)} />}
+        {percent != null && <progress className="sr-only" max={100} value={Math.min(100, percent)} />}
       </button>
       {open && (
-        <div data-floating="" className="absolute bottom-full right-0 mb-2 z-20 w-60 max-w-full rounded-xl border border-muted bg-panel p-3 space-y-2 text-xs">
+        <div data-floating="" className="absolute bottom-full left-0 max-h-[50vh] overflow-auto mb-2 z-20 w-60 max-w-full rounded-xl border border-muted bg-panel p-3 space-y-2 text-xs">
           <p className="text-muted">{basis}</p>
           <button className="block px-2 enabled:hover:bg-raised disabled:text-muted" disabled={disabled || fresh}
             onClick={() => compact.mutate()}>압축하기</button>
@@ -224,10 +292,12 @@ function ContextMenu({ api, busy }: { api: Api; busy: boolean }) {
           <button className="block px-2 enabled:hover:bg-raised disabled:text-muted" disabled={disabled || (fresh && !summary)}
             onClick={() => {
               updateConversation(id, { contextStart: messages.length, summary: undefined, context: undefined }, true)
+              setCompactState(id)
               compact.reset()
               setOpen(false)
             }}>초기화</button>
           <p className="text-muted">화면 기록을 유지하고 이전 대화와 요약을 전송에서 제외합니다.</p>
+          {failed && <p role="alert" className="text-failure">자동 압축을 하지 못해 원래 대화로 보냈습니다.</p>}
           {compact.error && <p role="alert" className="text-failure">{compact.error.message}</p>}
         </div>
       )}
@@ -244,7 +314,10 @@ function useDispatch(api: Api, chatId: string) {
       if (!current?.repo) throw new Error('대화 폴더를 확인하세요.')
       return api.startPlan({
         repo: current.repo,
-        tasks: cards.map(({ id, task, title, branch, agent, depends_on }) => ({ id, task, title, branch, agent, depends_on, reviewer: reviewer ?? undefined })),
+        tasks: cards.map(card => {
+          const {id,task,title,branch,agent,depends_on} = card
+          return {id,task,title,branch,agent,depends_on,...startGuidance(current.repo,card),reviewer: reviewer ?? undefined}
+        }),
       })
     },
     onError: (error, { index }) => {
@@ -282,10 +355,14 @@ function useDispatch(api: Api, chatId: string) {
   }
   const send = useMutation({
     mutationKey: ['chat', chatId, 'send'],
-    mutationFn: (turns: Turn[]) => {
+    mutationFn: async (turns: Turn[]) => {
       const current = conversation(chatId)
       if (!current) throw new Error('대화가 삭제되었습니다.')
-      return api.chat(requestHistory(current, turns))
+      if (current.kind === 'worker') throw new Error('직접 맡긴 작업은 대화를 사용하지 않습니다.')
+      if (shouldCompact(current, turns)) await tryAutoCompact(api, current, turns)
+      const latest = conversation(chatId)
+      if (!latest) throw new Error('대화가 삭제되었습니다.')
+      return api.chat({ ...requestHistory(latest, turns), ...chatGuidance(latest.repo) })
     },
     onError: (error, turns) => {
       const current = conversation(chatId)
@@ -293,23 +370,18 @@ function useDispatch(api: Api, chatId: string) {
       patchTurn(chatId, turns.length - 1, { replyError: error.message })
       if (turns.at(-1)?.kind !== 'report') void notifyReply(current, 'failure')
     },
-    onSuccess: ({ reply, tasks, files, context }, turns) => {
+    onSuccess: ({ reply, tasks, files, context, interview }, turns) => {
       const current = conversation(chatId)
       if (!current || current.messages.length !== turns.length) return
       if (files?.length) void cache.invalidateQueries({ queryKey: ['svg', chatId] })
-      const cards = tasks.map(({ id, task, title, branch, depends_on }) => ({ id, task, title, branch, depends_on, agent: current.worker }))
-      const index = current.messages.length
+      const cards = tasks.map(({ id, task, title, branch, depends_on, skills }) => ({ id, task, title, branch, depends_on, skills:readSkills(skills), planned:true, agent: current.worker }))
       updateConversation(chatId, {
         context,
         messages: [...current.messages, {
-          role: 'assistant', files, cards, text: reply.trim() ? reply : '응답 내용이 없습니다.',
+          role: 'assistant', files, cards, interview:readInterview(interview), text: reply.trim() ? reply : '응답 내용이 없습니다.',
         }],
       }, true)
-      // 보고에 대한 추가 제안을 자동 실행하면 답변 요청이 무한히 반복될 수 있습니다.
-      if (turns.at(-1)?.kind === 'report') return
-      const autoStart = cards.length > 0 && !!current.repo && current.auto
-      void notifyReply(current, cards.length && !autoStart ? 'proposal' : 'reply')
-      if (autoStart) dispatch(index, cards)
+      if (turns.at(-1)?.kind !== 'report') void notifyReply(current, cards.length ? 'proposal' : 'reply')
     },
   })
   return { send, dispatch }
@@ -339,6 +411,16 @@ function reviewNotice(detail: Detail, change?: Record<string, unknown>) {
   }
 }
 
+const reportInstruction = '아래 결과를 요약해 주세요. 추가 작업은 제안하지 마세요.'
+const runLimit = 4000
+const messageLimit = 8000
+const omission = '…(뒷부분 생략)'
+
+function shorten(text: string, limit: number) {
+  const chars = Array.from(text)
+  return chars.length <= limit ? text : chars.slice(0, limit - Array.from(omission).length).join('') + omission
+}
+
 export function describeRun(card: Card, detail: Detail) {
   const { state, events } = detail
   const workflow = events.find((event) =>
@@ -359,11 +441,25 @@ export function describeRun(card: Card, detail: Detail) {
   )?.payload
   const failure = last?.revision_failed ? '의견대로 고치지 못했습니다. ' + String(last.reason) : undefined
   const review = reviewNotice(detail, last)
-  const note = review && [review.title, Array.from(review.reason).slice(0, 300).join('')].join(' ').trim()
+  const note = review && [review.title, shorten(review.reason, 300)].join(' ').trim()
   const notes = [...new Set([note, failure, summary, reason].filter((value) => typeof value === 'string' && value))]
   const agent = [card.agent.kind, card.agent.model].filter(Boolean).join(' ')
-  return `${card.id} (${card.runId}) / ${agent} / ${outcomes[state]}${gate}\n` +
-    Array.from(notes.join('\n') || '요약 없음').slice(0, 1000).join('')
+  const header = `${card.id} (${card.runId}) / ${agent} / ${outcomes[state]}${gate}\n`
+  return shorten(header + (notes.join('\n') || '요약 없음'), runLimit)
+}
+
+export function workReport(results: string[]) {
+  const intro = '작업 보고\n\n' + reportInstruction
+  let available = messageLimit - Array.from(intro).length - results.length * 2
+  // 짧은 보고에서 남는 분량을 긴 보고에 나눠 마지막 작업도 빠지지 않게 합니다.
+  const lengths = results.map(text => Array.from(text).length).sort((a, b) => a - b)
+  let share = runLimit
+  for (const [index, length] of lengths.entries()) {
+    share = Math.min(runLimit, Math.floor(available / (lengths.length - index)))
+    if (length >= share) break
+    available -= length
+  }
+  return [intro, ...results.map(text => shorten(text, share))].join('\n\n')
 }
 
 function ReportWatcher({ api, chatId, index, cards }: {
@@ -376,8 +472,9 @@ function ReportWatcher({ api, chatId, index, cards }: {
   })
   const cache = useQueryClient()
   const revising = useIsMutating({ mutationKey: ['revise'] })
+  const preparing = useLibrary(state => state.loading || state.saving)
   useEffect(() => {
-    if (busy) return
+    if (preparing || busy || conversation(chatId)?.kind === 'worker') return
     // 동시에 끝난 보고도 대화에 하나씩 추가하며, 다시 열면 마지막으로 보고한 의견부터 비교합니다.
     const messages = conversation(chatId)?.messages
     const source = messages?.[index]
@@ -394,11 +491,7 @@ function ReportWatcher({ api, chatId, index, cards }: {
     })
     if (!ready.length || (!source.reported && ready.length !== source.cards.length)) return
     const selected = source.reported ? ready.slice(0, 1) : ready
-    const text = [
-      '작업 보고',
-      '아래 결과를 요약해 주세요. 추가 작업은 제안하지 마세요.',
-      ...selected.map(({ card, detail }) => describeRun(card, detail)),
-    ].join('\n\n')
+    const text = workReport(selected.map(({ card, detail }) => describeRun(card, detail)))
     const updated = source.cards.map(card => {
       const entry = selected.find(item => item.card === card)
       return entry ? { ...card, reportedSeq: entry.seq } : card
@@ -417,7 +510,7 @@ function ReportWatcher({ api, chatId, index, cards }: {
 export function Reports({ api, runs }: { api: Api; runs: Run[] }) {
   const conversations = useChat((state) => state.conversations)
   const ids = new Set(runs.map((run) => run.id))
-  return conversations.flatMap(({ id, messages }) => messages.map((turn, index) =>
+  return conversations.filter(chat => chat.kind !== 'worker').flatMap(({ id, messages }) => messages.map((turn, index) =>
     turn.dispatch === 'started' && turn.cards.length > 0 &&
     turn.cards.every((card) => card.runId && ids.has(card.runId)) ? (
       <ReportWatcher key={id + ':' + index} api={api} chatId={id} index={index} cards={turn.cards} />
@@ -496,9 +589,12 @@ function Decision({ api, id, view, inline = false, reported }: {
   const stopped = detail.data?.run.stopped
   if (stopped && !inline) return null
   if (reported && !stopped && !progress) return null
+  if (inline && !stopped && !progress && !merging && state !== 'awaiting_approval') {
+    if (detail.error) return <span role="alert">{detail.error.message}</span>
+    return state === 'failed' ? <Button size="sm" variant="ghost" onClick={() => view(id)}>변경 보기</Button> : null
+  }
   if (inline && (stopped || (state !== 'awaiting_approval' && !merging)))
     return <div className="flex w-full flex-wrap items-center gap-2">
-      <Button variant="outline" onClick={() => view(id)}>보기</Button>
       {stopped ? <>
         <ResumeButton api={api} id={id} />
         {state !== 'merging' && <DiscardButton key={id} api={api} id={id}>
@@ -509,7 +605,7 @@ function Decision({ api, id, view, inline = false, reported }: {
         </p>
       </> : <>
         {detail.data && <StopButton api={api} id={id} detail={detail.data} />}
-        {progress && !reported && <span role="status">{progress}</span>}
+        {progress && !reported && <span className="sr-only" role="status">{progress}</span>}
       </>}
     </div>
   return (
@@ -534,24 +630,29 @@ function Decision({ api, id, view, inline = false, reported }: {
 
 export type DraftInput = { focus: () => void; append: (message: string) => boolean }
 
-function messageBody(text: string, open: (url: string) => void) {
-  const parts: React.ReactNode[] = []
-  let start = 0
-  for (const { index, href, label } of messageLinks(text)) {
-    parts.push(text.slice(start, index), <a key={index} href={href} title={href}
-      className="text-running underline underline-offset-2"
-      onClick={event => {
-        event.preventDefault()
-        open(href)
-      }}>{label}</a>)
-    start = index + label.length
-  }
-  parts.push(text.slice(start))
-  return parts
+const workerExamples = [
+  ['오타 수정', 'README에서 오타만 찾아 고쳐 주세요.'],
+  ['테스트 추가', '다음 함수의 빈 입력 처리 테스트를 하나 추가해 주세요.\n'],
+]
+
+function StartedWork({ api, id, direct, openWeb }: {
+  api: Api; id: string; direct: boolean; openWeb: (url: string) => void
+}) {
+  const { data } = useQuery(runDetailQuery(api, id, direct))
+  const summary = direct && data?.events.findLast(event =>
+    event.type === 'step_finished' && event.payload.step === 'implementing' &&
+    event.seq > revisionSeq(data))?.payload.summary
+  return <>
+    {direct && typeof summary === 'string' && summary.trim() &&
+      <div className="mt-2"><ConversationText text={summary} openWeb={openWeb} /></div>}
+    <AppliedInstructions detail={data} />
+  </>
 }
 
 export function Chat({
+  manageLibrary,
   openWeb,
+  openChanges,
   addProject,
   ref,
   api,
@@ -559,7 +660,9 @@ export function Chat({
   actions,
   show,
   visible,
-  fileOpen,
+  previewOpen,
+  runs,
+  notice,
   renderStatus,
 }: {
   api: Api
@@ -568,30 +671,48 @@ export function Chat({
   show: () => void
   view: (id: string) => void
   ref?: React.Ref<DraftInput>
+  runs: Map<string, Run>
+  notice: React.ReactNode
+  manageLibrary: (kind:'skill'|'template') => void
   renderStatus: (id: string, ordered: boolean) => React.ReactNode
   openWeb: (url: string) => void
-  fileOpen: boolean
+  openChanges: (id: string) => void
+  previewOpen: boolean
   visible: boolean
 }) {
-  const { id: chatId, repo, lead, worker, reviewer, auto, messages, contextStart, summary } = useChat(activeConversation)
+  const { kind: chatKind, id: chatId, repo, lead, worker, reviewer, messages, contextStart, summary } = useChat(activeConversation)
   const names = useNames()
+  const direct = chatKind === 'worker'
+  const assigned = direct && messages.length > 0
+  const limit = direct ? 4000 : messageLimit
+  const last = names.worker.charCodeAt(names.worker.length - 1)
+  const consonant = last >= 0xac00 && last <= 0xd7a3 && (last - 0xac00) % 28 !== 0
   const noProjects = useChat(state => !state.projects.length)
   const welcome = noProjects && !repo && !messages.length
   const folderTrigger = useRef<HTMLButtonElement>(null)
   const storageWarning = useStorageWarning()
-  const [draft, setDraft] = useState('')
+  const [draft, changeDraft] = useState(() => drafts.get(chatId) ?? '')
+  const [skills,setSkills] = useState<string[]>([])
+  const [templateError, setTemplateError] = useState('')
+  function setDraft(value: string) {
+    setTemplateError('')
+    if (value) drafts.set(chatId, value)
+    else drafts.delete(chatId)
+    changeDraft(value)
+  }
   const input = useRef<HTMLTextAreaElement>(null)
   const focusDraft = useRef(false)
+  function append(message: string) {
+    const next = draft ? draft + '\n\n' + message : message
+    if (!input.current || next.length > limit) return false
+    setDraft(next)
+    focusDraft.current = true
+    return true
+  }
   useImperativeHandle(ref, () => ({
     focus: () => input.current?.focus(),
-    append(message: string) {
-      const next = draft ? draft + '\n\n' + message : message
-      if (next.length > 8000) return false
-      setDraft(next)
-      focusDraft.current = true
-      return true
-    },
-  }), [draft])
+    append,
+  }), [draft, chatId, limit])
   const log = useRef<HTMLDivElement>(null)
   const savedScroll = useRef<number | null>(null)
   const wasVisible = useRef(visible)
@@ -609,19 +730,24 @@ export function Chat({
   })
   const { send, dispatch } = useDispatch(api, chatId)
   const start = useMutation({
+    retry: false,
     mutationKey: ['chat', chatId, 'run'],
     mutationFn: ({ card }: { card: Card; index: number }) =>
-      api.start('', card.agent, card.task, repo, card.title, card.branch, card.reviewer ?? undefined),
+      api.start('', card.agent, card.task, repo, card.title, card.branch, card.reviewer ?? undefined, startGuidance(repo,card)),
     onError: (error, { card, index }) => {
-      updateCard(chatId, index, card.id, { dispatchError: error.message })
+      const unknown = direct && !/\(4\d\d\)$/.test(error.message)
+      updateCard(chatId, index, card.id, { dispatchError: unknown
+        ? error.message + ' 접수 결과를 확인할 수 없습니다. 실행 목록을 먼저 확인하세요.' : error.message })
+      if (direct) patchTurn(chatId, index, { dispatch: 'failed' })
     },
     onSuccess: ({ id }, { card, index }) => {
-      updateCard(chatId, index, card.id, { runId: id, reviewer: card.reviewer, dispatchError: undefined })
+      updateCard(chatId, index, card.id, { runId: id, agent: card.agent, reviewer: card.reviewer, dispatchError: undefined })
       patchTurn(chatId, index, { dispatch: 'started', dispatchError: undefined })
       void cache.invalidateQueries({ queryKey: ['runs'] })
     },
   })
   // 대화를 다시 열면 이전 컴포넌트가 시작한 요청도 중복 실행을 막아야 합니다.
+  const compacting = useCompactState(state => state[chatId]?.pending)
   const sending = useIsMutating({ mutationKey: ['chat', chatId, 'send'] }) > 0
   const pendingRuns = useMutationState({
     filters: { mutationKey: ['chat', chatId, 'run'], status: 'pending' },
@@ -632,10 +758,27 @@ export function Chat({
   const picking = useIsMutating({ mutationKey: ['chat', chatId, 'pick'] }) > 0
   const choosingFolder = useIsMutating({ mutationKey: ['chat', chatId, 'pick', 'folder'] }) > 0
   const reviewerUnavailable = !!reviewer && !available(reviewer)
-  const cannotStart = starting || picking || !repo || reviewerUnavailable
+  const { loading, failed, warning, saving } = useLibrary()
+  const cannotStart = loading || saving || starting || picking || !repo || reviewerUnavailable
+  function startCard(index: number, card: Card) {
+    const current = conversation(chatId)
+    if (!current || cache.isMutating({ mutationKey: ['chat', chatId, 'run'] }) ||
+        current.messages[index]?.cards.some(item => item.id === card.id && item.runId)) return
+    if (direct && current.messages[index]?.dispatch !== 'starting') patchTurn(chatId, index, { dispatch: 'starting' })
+    start.mutate({ index, card: { ...card, reviewer } })
+  }
   function sendBlockReason() {
+    if (loading || saving) return '지침함을 준비하고 있어요.'
+    if (direct) {
+      if (!repo) return '일을 시키려면 프로젝트 폴더를 고르세요'
+      if (picking || starting || assigned) return '맡긴 일이 있습니다.'
+      if (status.isPending || status.isFetching) return '로그인을 확인하고 있습니다.'
+      if (!available(worker)) return '구독으로 로그인한 ' + names.worker + ' AI를 선택하세요.'
+      if (reviewerUnavailable) return '구독으로 로그인한 검토 AI를 선택하세요.'
+      return ''
+    }
     if (choosingFolder) return '폴더를 선택하고 있습니다.'
-    if (sending) return names.lead + ' 답변을 기다리고 있습니다.'
+    if (sending) return compacting ? compactLabel : names.lead + ' 답변을 기다리고 있습니다.'
     if (status.isPending || status.isFetching) return names.lead + ' 로그인을 확인하고 있습니다.'
     if (!available(lead)) return '구독으로 로그인한 ' + names.lead + ' AI를 선택하세요.'
     if (unanswered) return '이전 메시지를 다시 시도하거나 새 대화를 시작하세요.'
@@ -643,21 +786,20 @@ export function Chat({
   }
   const reason = sendBlockReason()
   const blocked = !!reason
-  const askHelp = names.worker + '에게 맡기기 전에 확인해요'
-  const autoHelp = '확인 없이 바로 맡겨요'
+  const folderHint = !repo ? '폴더 없이 일반 대화 중, 작업을 맡기려면 폴더를 고르세요' : ''
   const folderButton = (
     <Button
       variant={repo ? 'ghost' : 'default'}
       size="sm"
-      className="min-w-0 max-w-48"
+      className="min-w-0 max-w-[min(12rem,50%)] text-xs disabled:bg-transparent"
       title={repo || undefined}
       disabled={picking || (!!repo && !!messages.length)}
       ref={folderTrigger}
-      onClick={event => messages.length ? folder.mutate() : addProject(event.currentTarget)}
+      onClick={event => direct || messages.length ? folder.mutate() : addProject(event.currentTarget)}
     >
       <Folder />
       <span className="truncate">
-        {repo ? (repo.split(/[\\/]/).filter(Boolean).at(-1) ?? repo) : '폴더 고르기 (선택)'}
+        {repo ? (repo.split(/[\\/]/).filter(Boolean).at(-1) ?? repo) : direct ? '폴더 고르기' : '폴더 고르기 (선택)'}
       </span>
     </Button>
   )
@@ -674,9 +816,9 @@ export function Chat({
     wasVisible.current = visible
   }, [visible, messages.length, sending, contextStart, summary])
   useEffect(() => {
-    if (!visible || fileOpen || blocked || document.querySelector('dialog[open]')) return
-    if (!document.activeElement?.matches('[aria-label="대화 이름"]')) input.current?.focus()
-  }, [visible, blocked, fileOpen])
+    if (!visible || previewOpen || blocked || document.querySelector('dialog[open], [role=menu]')) return
+    if (!document.activeElement?.matches('[aria-label="대화 이름"], [role=tab]')) input.current?.focus()
+  }, [visible, blocked, previewOpen])
   useEffect(() => {
     if (folder.isError || (folder.isSuccess && !folder.data)) folderTrigger.current?.focus()
   }, [folder.isError, folder.isSuccess, folder.data, folder.submittedAt])
@@ -689,28 +831,33 @@ export function Chat({
   }, [visible, draft])
   function submit() {
     if (blocked || !draft.trim() || conversation(chatId)?.messages !== messages) return
+    if (direct) {
+      const task = draft.trim()
+      if (draft.length > limit || messages.length) return
+      const title = Array.from(task.split(/\r|\n/, 1)[0]).slice(0, 40).join('')
+      const card = { id: 'work', title, task, agent: worker, reviewer, skills }
+      updateConversation(chatId, { messages: [
+        { role: 'user', text: task, cards: [] },
+        { role: 'assistant', text: title, cards: [card], dispatch: 'starting' },
+      ] }, true)
+      setDraft('')
+      startCard(1, card)
+      return
+    }
     const turns = [...messages, { role: 'user' as const, text: draft, cards: [] }]
     updateConversation(chatId, { messages: turns }, true)
     setDraft('')
     send.mutate(turns)
   }
   return (
-    <section aria-label={names.lead + ' 대화'} className="flex flex-col h-full min-h-0">
+    <section aria-label={names[chatKind ?? 'lead'] + ' 대화'} className="flex flex-col h-full min-h-0">
       {actions &&
         createPortal(
-          <Button
-            size="icon"
-            title="새 대화"
-            aria-label="새 대화"
-            variant="ghost"
-            onClick={() => {
-              show()
-              newConversation()
-              input.current?.focus()
-            }}
-          >
-            <Plus />
-          </Button>,
+          <ConversationMenu label="새 대화" choose={kind => {
+            show()
+            newConversation(undefined, undefined, false, kind)
+            input.current?.focus()
+          }} />,
           actions,
         )}
 
@@ -721,12 +868,12 @@ export function Chat({
       )}
       <div ref={log} onScroll={event => {
         if (visible) savedScroll.current = event.currentTarget.scrollTop
-      }} className="flex-1 min-h-0 overflow-y-auto px-6 py-8">
+      }} className="flex-1 min-h-0 overflow-y-auto px-4 py-6">
         <div className="mx-auto max-w-[760px] space-y-5">
           {!messages.length && (
             <div className="space-y-4 py-4 text-center">
-              <h1>{welcome ? '무엇을 도와드릴까요?' : '어떤 작업을 맡기시겠어요?'}</h1>
-              {welcome ? (
+              <h1>{direct ? '어떤 일을 시킬까요?' : welcome ? '무엇을 도와드릴까요?' : '어떤 작업을 맡기시겠어요?'}</h1>
+              {direct ? <p className="text-muted">{names.worker}{consonant ? '이' : '가'} 바로 시작합니다. 끝나면 결과를 보고 승인하거나 거절할 수 있습니다.</p> : welcome ? (
                 <>
                   <div className="flex flex-wrap justify-center gap-3">
                     {roles.map(role => (
@@ -748,7 +895,7 @@ export function Chat({
               )}
               {!draft && (
                 <div className="flex flex-wrap justify-center gap-2">
-                  {(repo ? projectExamples : chatExamples).map(([label, text]) => (
+                  {(direct ? workerExamples : repo ? projectExamples : chatExamples).map(([label, text]) => (
                     <Button key={label} size="sm" variant="outline" onClick={() => {
                       focusDraft.current = true
                       setDraft(text)
@@ -758,37 +905,45 @@ export function Chat({
               )}
             </div>
           )}
-          <div role="log" aria-live="polite" className="space-y-7 leading-6">
-            {messages.map(({ role, text, cards, files, kind, source, reported, dispatchError, dispatch: stage }, index) => (
+          <div role="log" aria-live="polite" className="space-y-6">
+            {messages.map(({ role, text, cards, files, interview, kind, source, reported, dispatchError, dispatch: stage }, index) => (
               <div key={index} className="space-y-3">
-                <div
+                {(!direct || role === 'user') && <div
                   className={
                     kind === 'report'
-                      ? 'mx-auto max-w-[640px] space-y-3 rounded-xl border bg-panel p-4'
+                      ? 'space-y-2 text-muted text-xs'
                       : role === 'user'
                       ? 'ml-auto w-fit max-w-[80%] rounded-xl px-4 py-3 bg-raised'
                       : ''
                   }
                 >
                   <p className="sr-only">{role === 'user' ? '사용자' : names.lead}</p>
-                  <p className="whitespace-pre-wrap break-words">{messageBody(text, openWeb)}</p>
+                  <div data-message-body>
+                    <ConversationText openWeb={openWeb} plain={role === 'user' && kind !== 'report'}
+                      text={kind === 'report' ? text.replace(reportInstruction, '') : text} />
+                  </div>
                   {kind === 'report' && source !== undefined && messages[source]?.cards.map(({ runId }) =>
                     runId && (!messages[index].reportRun || messages[index].reportRun === runId) &&
                     !messages.slice(index + 1).some(turn => turn.reportRun === runId) &&
-                    <Decision key={runId} api={api} id={runId} view={view} />,
+                    <Decision key={runId} api={api} id={runId} view={openChanges} />,
                   )}
-                </div>
-                {role === 'assistant' && (
+                </div>}
+                {!direct && role === 'assistant' && (
                   <Attachments chatId={chatId} text={text} files={files} />
                 )}
-                {!auto && stage !== 'starting' && cards.some((card) => !card.runId) && (
-                  <p className="text-sm">내용을 확인하고 시작해 주세요.</p>
+                {!direct && interview && <InterviewCard data={interview} insert={answer => {
+                  if (!append(answer)) setTemplateError(`추천 답을 넣으면 ${limit}자를 넘어요. 초안을 줄여 주세요.`)
+                }}/>}
+                {!direct && !interview?.questions.length && cards.some((card) => !card.runId) && (
+                  <p className="text-sm">내용을 확인하고 시작해 주세요. 바꾸고 싶은 점은 대화로 말씀해 주세요.</p>
                 )}
-                {(dispatchError || (stage === 'starting' && !starting)) && (
+                {direct && stage === 'starting' && !starting && !cards[0]?.runId &&
+                  <p role="alert">접수 결과를 확인할 수 없습니다. 실행 목록을 먼저 확인하세요.</p>}
+                {!direct && (dispatchError || (stage === 'starting' && !starting)) && (
                   <div role="alert" className="flex flex-wrap items-center gap-2 text-failure">
                     {dispatchError ?? '접수 결과를 확인할 수 없습니다. 실행 목록을 먼저 확인하세요.'}
                     {settings(dispatchError)}
-                    <Button size="sm" disabled={cannotStart || cards.some((c) => !c.runId && (!c.task.trim() || !available(c.agent)))}
+                    <Button size="sm" disabled={cannotStart || cards.some((c) => !c.runId && ((!c.planned && !c.task.trim()) || !available(c.agent)))}
                       onClick={() => dispatch(index, cards.filter((card) => !card.runId))}>
                       다시 맡기기
                     </Button>
@@ -800,7 +955,7 @@ export function Chat({
                     size="sm"
                     disabled={
                       cannotStart ||
-                      cards.some((c) => !c.runId && (!c.task.trim() || !available(c.agent)))
+                      cards.some((c) => !c.runId && ((!c.planned && !c.task.trim()) || !available(c.agent)))
                     }
                     onClick={() => {
                       start.reset()
@@ -811,11 +966,26 @@ export function Chat({
                   </Button>
                 )}
                 {!!cards.length && (
-                  <div className="divide-y rounded-xl border bg-panel">
+                  <div className="space-y-2">
                     {cards.map((card) => {
-                      const selectedReviewer = card.runId ? card.reviewer : reviewer
+                      const runId = card.runId
+                      const title = card.title || card.id
+                      if (runId) return (
+                        <article key={card.id} aria-label={title} className="min-w-0">
+                          <button className="flex h-8 w-full items-center gap-2 text-left hover:bg-raised"
+                            aria-label={title + ' 실행 열기'} title={card.task} onClick={() => view(runId)}>
+                            <span className="max-w-[40%] truncate">{title}</span>
+                            <span className="min-w-0 flex-1 truncate text-xs text-muted">{!direct && (card.planned ? parseOrder(card.task).requirement : card.task.split(/\r|\n/, 1)[0])}</span>
+                            {renderStatus(runId, !!card.depends_on?.length)}
+                          </button>
+                          {runs.get(runId)?.finished_at
+                            ? !reported && runs.get(runId)?.status === 'failed' &&
+                              <Button size="sm" variant="ghost" onClick={() => view(runId)}>변경 보기</Button>
+                            : <Decision api={api} id={runId} view={openChanges} inline reported={reported} />}
+                          <StartedWork api={api} id={runId} direct={direct} openWeb={openWeb} />
+                        </article>
+                      )
                       const locked =
-                        !!card.runId ||
                         pendingRuns.some((run) =>
                           run.index === index && (!run.card || run.card.id === card.id),
                         )
@@ -823,58 +993,45 @@ export function Chat({
                         <article
                           key={card.id}
                           aria-label={card.title || card.id}
-                          className="grid grid-cols-[minmax(0,1fr)] gap-2 p-3"
+                          className="card grid grid-cols-[minmax(0,1fr)] gap-2 p-3"
                         >
-                          <h2 className="break-all font-mono text-xs text-primary w-fit max-w-full bg-raised rounded-full px-2 py-1">
+                          <h2 className="break-all text-[13px] leading-5 font-medium">
                             {card.title || card.id}
                           </h2>
                           {!!card.depends_on?.length && (
                             <p className="text-xs text-muted break-all">먼저 끝나야 하는 작업: {card.depends_on.join(', ')}</p>
                           )}
-                          <textarea
-                            aria-label={card.id + ' 지시문'}
-                            rows={3}
-                            maxLength={4000}
-                            disabled={locked}
-                            className="w-full rounded-xl border p-3 bg-panel"
-                            value={card.task}
-                            onChange={(e) => updateCard(chatId, index, card.id, { task: e.target.value })}
-                          />
+                          {!direct && <WorkOrderCard card={card} locked={locked}
+                            change={task => updateCard(chatId,index,card.id,{task,dispatchError:undefined})}/>}
+                          <SkillPicker repo={repo} selected={card.skills} locked={locked} manage={() => manageLibrary('skill')}
+                            change={skills => updateCard(chatId,index,card.id,{skills})}/>
                           <div className="flex flex-wrap items-center gap-2">
-                            <Choice
+                            {direct ? <AgentSettings api={api} disabled={locked}
+                              login={!available(worker) || reviewerUnavailable} /> : <Choice
                               label={names.worker + ' AI'}
                               api={api}
                               value={card.agent}
                               disabled={locked}
                               change={(agent) => updateCard(chatId, index, card.id, { agent })}
-                            />
+                            />}
                             {!cards.some((item) => item.depends_on?.length) && <Button
                               className="ml-auto"
                               disabled={
-                                locked || cannotStart || !card.task.trim() || !available(card.agent)
+                                locked || cannotStart || (!card.planned && !card.task.trim()) || !available(direct ? worker : card.agent)
                               }
-                              onClick={() => {
-                                start.mutate({ index, card: { ...card, reviewer } })
-                              }}
+                              onClick={() => startCard(index, direct ? { ...card, agent: worker } : card)}
                             >
-                              {card.runId ? '시작됨' : locked ? '시작 중…' : '시작'}
+                              {locked ? '시작 중…' : direct ? '다시 맡기기' : '시작'}
                             </Button>}
-                            {card.runId && (
-                              <>
-                                {renderStatus(card.runId, !!card.depends_on?.length)}
-                                <code className="text-xs text-muted break-all">{card.runId}</code>
-                                <Decision api={api} id={card.runId} view={view} inline reported={reported} />
-                              </>
-                            )}
                           </div>
-                          <ReviewerLabel reviewer={selectedReviewer} />
+                          <ReviewerLabel reviewer={reviewer} />
                           {!locked && card.dispatchError && !dispatchError && (
                             <div role="alert" className="text-failure">
                               {card.dispatchError}
                               {settings(card.dispatchError)}
-                              {card.dispatchError.includes('테스트 명령을 먼저 정해 주세요.') && (
-                                <Button size="sm" disabled={cannotStart || !card.task.trim() || !available(card.agent)}
-                                  onClick={() => start.mutate({ index, card: { ...card, reviewer } })}>
+                              {!direct && card.dispatchError.includes('테스트 명령을 먼저 정해 주세요.') && (
+                                <Button size="sm" disabled={cannotStart || (!card.planned && !card.task.trim()) || !available(card.agent)}
+                                  onClick={() => startCard(index,card)}>
                                   다시 맡기기
                                 </Button>
                               )}
@@ -890,7 +1047,7 @@ export function Chat({
                     {summary ? (
                       <details>
                         <summary className="cursor-pointer">여기까지 압축됨</summary>
-                        <p className="whitespace-pre-wrap break-words text-left p-3">{summary}</p>
+                        <div className="text-left p-3"><ConversationText text={summary} openWeb={openWeb} /></div>
                       </details>
                     ) : '여기부터 새 컨텍스트'}
                   </div>
@@ -900,16 +1057,16 @@ export function Chat({
             {sending && (
               <p className="flex items-center gap-2 text-muted">
                 <LoaderCircle size={14} className="motion-safe:animate-spin" />
-                {names.lead} 생각 중…
+                {compacting ? compactLabel : names.lead + ' 생각 중…'}
               </p>
             )}
           </div>
-          {unanswered && !sending && (
+          {!direct && unanswered && !sending && (
             <div role="alert" className="flex gap-3 items-center text-failure">
               {messages.at(-1)?.replyError ?? '응답이 중단되었습니다.'}
               <Button
                 variant="outline"
-                disabled={choosingFolder || status.isFetching || !available(lead)}
+                disabled={loading || saving || choosingFolder || status.isFetching || !available(lead)}
                 onClick={() => send.mutate(messages)}
               >
                 다시 시도
@@ -918,20 +1075,30 @@ export function Chat({
           )}
         </div>
       </div>
-      <div className="px-6 pb-3 pt-2">
+      <div className="px-4 pb-3 pt-2 shrink-0">
         <div className="mx-auto max-w-[760px]">
+          {notice}
+          {failed && <p role="alert">{warning} 지침 없이 보내요.</p>}
+          {assigned ? <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-panel p-3">
+            <p className="min-w-0 flex-1 text-sm">이 {names.worker}{consonant ? '은' : '는'} 맡은 일이 있습니다. 다른 일은 새 {names.worker}에게 시켜 주세요.</p>
+            <Button onClick={() => newConversation(repo, undefined, false, 'worker')}>새 {names.worker}</Button>
+          </div> : <>
           <div className="rounded-xl border bg-panel p-3 focus-within:border-primary">
             <textarea
               id="chat-message"
               aria-label="메시지"
               ref={input}
               rows={2}
-              maxLength={8000}
+              maxLength={limit}
               value={draft}
-              className="block w-full resize-none px-1 placeholder:text-muted focus:outline-none"
-              placeholder="메시지 입력 (Shift+Enter로 줄바꿈)"
+              className="block w-full field-sizing-content min-h-[2lh] max-h-[40vh] overflow-y-auto resize-none px-1 placeholder:text-muted focus:outline-none"
+              placeholder={direct ? '시킬 일을 적어 주세요' : '메시지 입력'}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
+                if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey &&
+                  !e.nativeEvent.isComposing && e.keyCode !== 229 && selectBlank(e.currentTarget, e.currentTarget.selectionEnd)) {
+                  e.preventDefault()
+                }
                 if (
                   e.key === 'Enter' &&
                   !e.shiftKey &&
@@ -943,25 +1110,30 @@ export function Chat({
                 }
               }}
             />
-            <div className="relative flex flex-wrap items-center justify-end gap-2 mt-2">
-              <ContextMenu api={api} busy={sending || starting || picking || unanswered} />
-              <div role="group" aria-label="시작 방식" className="flex flex-wrap justify-end gap-1">
-                {[false, true].map(value => (
-                  <Button key={String(value)} size="sm" variant={auto === value ? 'default' : 'outline'}
-                    aria-pressed={auto === value} disabled={sending}
-                    title={value ? autoHelp : askHelp}
-                    onClick={() => updateConversation(chatId, { auto: value })}>
-                    {value ? '바로 시작' : '물어보고 시작'}
-                  </Button>
-                ))}
-              </div>
+            {blank.test(draft) && <p role="status" className="text-waiting text-sm">아직 채우지 않은 빈칸이 있어요.</p>}
+            {templateError && <p role="alert" className="text-failure text-sm">{templateError}</p>}
+            <div className="relative flex flex-wrap items-center gap-1 mt-2">
               <AgentSettings api={api} disabled={sending}
-                login={!status.isPending && (!available(lead) || !available(worker) || reviewerUnavailable)} />
+                login={!status.isPending && ((!direct && !available(lead)) || !available(worker) || reviewerUnavailable)} />
+              {!direct && <ContextMenu api={api} busy={sending || starting || picking || unanswered} />}
+              {direct && <SkillPicker direct repo={repo} selected={skills} change={setSkills} manage={() => manageLibrary('skill')}/>}
+              <TemplateMenu repo={repo} manage={() => manageLibrary('template')} insert={body => {
+                const prefix = draft ? draft + '\n\n' : ''
+                const next = prefix + body
+                if (next.length > limit) return setTemplateError(`템플릿을 넣으면 ${limit}자를 넘어요. 초안을 줄여 주세요.`)
+                setDraft(next)
+                queueMicrotask(() => {
+                  const el = input.current
+                  if (!el) return
+                  el.focus()
+                  if (!selectBlank(el, prefix.length)) el.setSelectionRange(next.length, next.length)
+                })
+              }} />
               <Button
                 aria-label="전송"
                 title="전송"
                 size="icon"
-                className="rounded-full"
+                className="ml-auto rounded-full"
                 disabled={blocked || !draft.trim()}
                 onClick={submit}
               >
@@ -969,16 +1141,20 @@ export function Chat({
               </Button>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2 mt-2 text-muted text-xs">
-            {/* 상태 문구가 사라질 때 버튼이 움직이지 않도록 도움말과 같은 줄에 표시합니다. */}
-            <p className="w-full break-words">
-              {reason ? <span role="status">{reason}</span> : auto ? autoHelp : askHelp}
-            </p>
-            {folderButton}
-            {repo && <ProjectTestButton key={repo} api={api} repo={repo} />}
-            {!repo && <span>폴더 없이 일반 대화 중, 작업을 맡기려면 폴더를 고르세요</span>}
+          <div className="mt-2 text-muted text-xs">
+            {/* 상태가 바뀌어도 폴더 버튼과 입력창의 위치를 유지합니다. */}
+            <div className="flex items-center gap-2">
+              {folderButton}
+              {reason && (
+                <span role="status" className={direct ? 'min-w-0 flex-1 break-words' : 'min-w-0 flex-1 truncate'} title={reason}>{reason}</span>
+              )}
+              {!reason && folderHint && (
+                <span className="min-w-0 flex-1 truncate" title={folderHint}>{folderHint}</span>
+              )}
+            </div>
             {folder.error && <span role="alert">폴더를 열 수 없습니다. 다시 선택하세요.</span>}
           </div>
+          </>}
         </div>
       </div>
     </section>

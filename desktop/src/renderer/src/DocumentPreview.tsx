@@ -1,3 +1,4 @@
+import { activeConversation, useChat } from './chatStore'
 import { createElement, memo, useEffect, useRef, useState } from 'react'
 import Markdown, { type Components, type ExtraProps } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -57,6 +58,10 @@ export default function DocumentPreview({ path, content, blocked, insert, childr
   const [source, setSource] = useState(false)
   const [quote, setQuote] = useState<Quote | null>(null)
   const [request, setRequest] = useState<string | null>(null)
+  const assigned = useChat(state => {
+    const chat = activeConversation(state)
+    return chat.kind === 'worker' && chat.messages.length > 0
+  })
   const [overflow, setOverflow] = useState(false)
   const long = content.length > 200000
   const rendered = !long && !source
@@ -111,7 +116,8 @@ export default function DocumentPreview({ path, content, blocked, insert, childr
             className="block w-full rounded-lg border bg-panel p-2"
             onChange={event => { setRequest(event.target.value); setOverflow(false) }} />
         </label>
-        {overflow && <p role="alert">대화 입력창에 쓰던 글이 길어 넣을 수 없습니다.</p>}
+        {overflow && <p role="alert">{assigned ? '입력창이 없어 의견을 넣지 못했습니다. 새 대화를 열어 주세요.'
+          : '대화 입력창에 쓰던 글이 길어 넣을 수 없습니다.'}</p>}
         <div className="flex gap-2">
           <Button size="sm" disabled={!request.trim()} onClick={() => {
             if (!insert(message(path, selected, request))) return setOverflow(true)

@@ -19,3 +19,11 @@ export function runDetailQuery(api: Api, id: string, enabled = true) {
     enabled: query => enabled && !query.state.data?.run.finished_at,
   })
 }
+
+export function approvalDiffQuery(api: Api, id: string, detail?: Detail) {
+  return queryOptions({
+    queryKey: ['diff', id, revisionSeq(detail)],
+    queryFn: () => api.diff(id),
+    enabled: detail?.state === 'awaiting_approval',
+  })
+}

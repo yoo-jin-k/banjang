@@ -1,5 +1,13 @@
 @import 'tailwindcss';
 @theme {
+  --text-xs: 11px;
+  --text-xs--line-height: 16px;
+  --text-sm: 12px;
+  --text-sm--line-height: 18px;
+  --text-base: 15px;
+  --text-base--line-height: 22px;
+  --text-lg: 18px;
+  --text-lg--line-height: 26px;
   --color-scrim: #000000;
   --color-preview: #ffffff;
   --color-baseplate: #fafafa;
@@ -20,18 +28,18 @@
 }
 html[data-theme="dark"] {
   color-scheme: dark;
-  --color-baseplate: #171717;
-  --color-panel: #1f1f1f;
-  --color-raised: #303030;
-  --color-line: #3d3d3d;
-  --color-ink: #fafafa;
-  --color-muted: #b8b8b8;
-  --color-primary: #e5e5e5;
-  --color-running: #aacfff;
-  --color-success: #98dfbf;
-  --color-failure: #ffb6bd;
-  --color-waiting: #f6d597;
-  --color-stopped: #c5c5c5;
+  --color-baseplate: #1B1B1C;
+  --color-panel: #121213;
+  --color-raised: #272729;
+  --color-line: #2E2E31;
+  --color-ink: #E6E6E7;
+  --color-muted: #939397;
+  --color-primary: #D0D0D3;
+  --color-running: #82AEF0;
+  --color-success: #79BF92;
+  --color-failure: #E08585;
+  --color-waiting: #E3B341;
+  --color-stopped: #A3A3A8;
 }
 @layer base {
   :root {
@@ -53,7 +61,7 @@ html[data-theme="dark"] {
     background: transparent;
   }
   body {
-    @apply bg-baseplate text-ink text-[13px] leading-5;
+    @apply bg-baseplate text-ink text-sm;
     overflow-wrap: anywhere;
     word-break: keep-all;
   }
@@ -64,11 +72,16 @@ html[data-theme="dark"] {
     @apply font-heading;
   }
   h1 {
-    @apply text-base font-semibold;
+    @apply text-lg font-medium;
   }
-  h2,
+  h2 {
+    @apply text-[13px] leading-5 font-medium;
+  }
   strong {
     @apply font-semibold;
+  }
+  code:not(.document *, .monaco-editor *) {
+    @apply text-xs;
   }
   button,
   summary,
@@ -76,7 +89,7 @@ html[data-theme="dark"] {
     cursor: pointer;
   }
   button {
-    @apply rounded-full font-medium;
+    @apply rounded-lg font-medium;
   }
   button:disabled {
     cursor: not-allowed;
@@ -97,40 +110,44 @@ html[data-theme="dark"] {
   }
 }
 @layer components {
+  .window-bar {
+    height: 36px;
+    flex-shrink: 0;
+    -webkit-app-region: drag;
+  }
+  .window-bar :is(button, input, [role="tablist"]), body:has(dialog[open], [role="dialog"]) .window-bar {
+    -webkit-app-region: no-drag;
+  }
   .center {
     @apply overflow-auto flex flex-1 justify-center items-center gap-3 text-muted p-6 text-center;
   }
   .card {
-    @apply bg-panel border rounded-xl;
+    @apply min-w-0 bg-panel border border-line rounded-xl;
   }
   .badge {
-    @apply inline-flex items-center rounded-full gap-1 shrink-0 text-xs whitespace-nowrap;
-  }
-  .badge::before {
-    content: '';
-    @apply size-2 rounded-full bg-current;
+    @apply inline-flex items-center rounded-lg gap-1 shrink-0 text-xs whitespace-nowrap;
   }
   header .badge {
     @apply border bg-panel px-2 h-6;
   }
   .run {
-    @apply block text-left w-full p-[7px] mb-1 rounded-xl border border-transparent hover:border-line hover:bg-raised;
+    @apply text-left w-full px-2 py-1 rounded-lg hover:bg-raised;
   }
   .run[aria-pressed='true'] {
-    @apply border-primary bg-raised font-semibold;
+    @apply bg-raised font-medium;
   }
   .run:focus-visible {
-    outline-width: 1px;
-    outline-offset: -1px;
+    outline-width: 2px;
+    outline-offset: -2px;
   }
   .run:focus-visible .run-title {
     text-decoration: underline;
   }
   .tab {
-    @apply h-8 px-3 rounded-full border border-transparent text-muted hover:border-line hover:text-ink hover:bg-raised;
+    @apply h-8 px-3 rounded-lg text-muted hover:text-ink hover:bg-raised;
   }
   .tab[aria-selected='true'] {
-    @apply border-primary bg-raised text-ink font-semibold;
+    @apply bg-raised text-ink font-medium;
   }
   .stage {
     @apply flex flex-col items-center gap-2 flex-1 relative text-xs text-muted;
@@ -140,7 +157,7 @@ html[data-theme="dark"] {
     @apply absolute h-px left-[calc(50%+24px)] right-[calc(-50%+24px)] top-4 bg-line;
   }
   .stage span {
-    @apply grid place-items-center rounded-full size-8 bg-raised border;
+    @apply grid place-items-center rounded-lg size-8 bg-raised border;
   }
   .stage svg {
     @apply size-4;
@@ -158,16 +175,10 @@ html[data-theme="dark"] {
     @apply text-waiting;
   }
   .stage[data-phase='active'] span {
-    @apply border-primary bg-panel outline outline-1 outline-offset-2 outline-primary;
+    @apply bg-raised border-line;
   }
   .stage[data-phase='stopped'] span {
     @apply border-stopped border-dashed text-stopped;
-  }
-}
-
-@media (width: 1200px) {
-  aside[aria-label="작업"] {
-    @apply absolute right-0 top-10 bottom-0 z-10 border-t border-muted;
   }
 }
 
@@ -220,3 +231,54 @@ html[data-theme="dark"] {
 .document :is(table, pre) { display: block; max-width: 100%; overflow-x: auto; }
 .document :is(th, td) { border: 1px solid var(--color-line); padding: 0.4em 0.8em; white-space: nowrap; }
 .document th { background: var(--color-raised); }
+
+.task-panel, .panel-bar {
+  width: var(--panel-width);
+}
+.task-panel {
+  container-type: inline-size;
+}
+[data-overlay="true"] > .task-panel, [data-large="true"] > .task-panel {
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 10;
+}
+[data-large="true"] > .task-panel {
+  width: var(--available);
+}
+@container (width < 480px) {
+  .file-columns > div:first-child {
+    width: 100%;
+    border: none;
+  }
+  .file-columns > .has-file, .file-columns > p {
+    display: none;
+  }
+}
+
+.conversation-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.conversation-text :is(p, li, blockquote, h1, h2, h3, h4, h5, h6) { white-space: pre-line; }
+.conversation-text :is(h1, h2, h3, h4, h5, h6) { font-weight: 650; }
+.conversation-text:not(.line-clamp-2) > * + * { margin-top: 0.55em; }
+.conversation-text:not(.line-clamp-2) :is(h1, h2) { font-size: 1.1em; }
+.conversation-text ul { list-style: disc; }
+.conversation-text ol { list-style: decimal; }
+.conversation-text :is(ul, ol) { padding-left: 1.5em; }
+.conversation-text blockquote { border-left: 3px solid var(--color-line); padding-left: 0.75em; }
+.conversation-text code { font-size: 0.94em; }
+.conversation-text:not(.line-clamp-2) :is(pre, :not(pre) > code) {
+  background: var(--color-raised);
+  border-radius: 0.3em;
+  padding: 0.1em 0.25em;
+}
+.conversation-text:not(.line-clamp-2) pre { overflow-x: auto; padding: 0.65em; }
+.conversation-text :is(th, td) { border: 1px solid var(--color-line); padding: 0.25em 0.55em; }
+.conversation-text.line-clamp-2 :is(pre, .overflow-x-auto, table, thead, tbody, tr, th, td) {
+  display: inline;
+  white-space: pre-wrap;
+  padding: 0;
+  border: none;
+}

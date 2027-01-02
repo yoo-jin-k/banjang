@@ -1,3 +1,4 @@
+import { registerLibrary } from './libraryIpc'
 import { registerWebView } from './webView'
 import {
   app,
@@ -88,8 +89,12 @@ if (primary) void app
     )
     nativeTheme.themeSource = 'light'
     const win = new BrowserWindow({
-      width: 1240,
-      height: 820,
+      width: 1280,
+      height: 800,
+      ...(process.platform === 'darwin' ? {
+        titleBarStyle: 'hiddenInset' as const,
+        trafficLightPosition: { x: 12, y: 11 },
+      } : {}),
       minWidth: 760,
       minHeight: 580,
       title: '반장',
@@ -163,6 +168,7 @@ if (primary) void app
       if (!selection.canceled && selection.filePath) await writeFile(selection.filePath, svg)
     })
     let enginePort: number | undefined
+    registerLibrary(win, verify)
     registerWebView(win, verify, () => enginePort)
     engine = start()
     ipcMain.handle('engine:connection', async (e) => {

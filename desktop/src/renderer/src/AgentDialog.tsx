@@ -130,7 +130,7 @@ export function AgentDialog({
           <label className="block">
             모델
             <select
-              className="mt-2 h-8 w-full rounded-full border bg-panel px-2"
+              className="mt-2 h-8 w-full rounded-lg border bg-panel px-2"
               value={preset}
               onChange={(event) => setPreset(event.target.value)}
             >
@@ -145,7 +145,7 @@ export function AgentDialog({
             <label htmlFor="model">모델 직접 입력 (선택)</label>
             <input
               id="model"
-              className="mt-2 h-8 w-full rounded-full border bg-panel px-2"
+              className="mt-2 h-8 w-full rounded-lg border bg-panel px-2"
               placeholder="기본 모델(설정 따름)"
               value={custom}
               aria-invalid={invalid}

@@ -24,3 +24,12 @@ test.each(['@theme', 'html[data-theme="dark"]'])('%s 본문과 상태 글자의 
     }
   }
 })
+
+test('다크 화면은 지정한 배경과 상태 색을 사용합니다', () => {
+  const tokens = css.split('html[data-theme="dark"] {')[1].split('}')[0]
+  for (const [key, value] of Object.entries({
+    baseplate: '1B1B1C', panel: '121213', raised: '272729', line: '2E2E31',
+    ink: 'E6E6E7', muted: '939397', primary: 'D0D0D3', running: '82AEF0',
+    success: '79BF92', failure: 'E08585', waiting: 'E3B341', stopped: 'A3A3A8',
+  })) expect(tokens).toContain('--color-' + key + ': #' + value + ';')
+})

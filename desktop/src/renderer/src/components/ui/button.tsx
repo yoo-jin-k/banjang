@@ -4,12 +4,12 @@ import { clsx } from 'clsx'
 import { twMerge } from 'tailwind-merge'
 
 const buttonVariants = cva(
-  'inline-flex shrink-0 items-center justify-center gap-2 rounded-full text-[13px] font-medium transition-colors disabled:pointer-events-none disabled:bg-raised disabled:text-muted disabled:border-line [&_svg]:size-4',
+  'inline-flex shrink-0 items-center justify-center gap-2 rounded-lg text-sm font-medium transition-colors disabled:pointer-events-none disabled:bg-raised disabled:text-muted disabled:border-line [&_svg]:size-4',
   {
     variants: {
       variant: {
         default: 'bg-ink text-panel enabled:hover:bg-primary',
-        outline: 'border bg-panel text-ink enabled:hover:bg-raised enabled:hover:border-muted aria-pressed:border-primary aria-pressed:bg-raised',
+        outline: 'border bg-panel text-ink enabled:hover:bg-raised enabled:hover:border-muted aria-pressed:bg-raised',
         ghost: 'bg-transparent text-muted enabled:hover:bg-raised enabled:hover:text-ink',
         destructive: 'border border-failure bg-panel text-failure enabled:hover:bg-raised',
       },

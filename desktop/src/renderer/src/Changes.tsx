@@ -5,6 +5,7 @@ import * as monaco from 'monaco-editor/esm/vs/editor/editor.api'
 import 'monaco-editor/esm/vs/base/browser/ui/codicons/codicon/codicon.css'
 import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker'
 import { sections } from './patch'
+import { readerColor } from './readerColor'
 
 self.MonacoEnvironment = { getWorker: () => new EditorWorker() }
 loader.config({ monaco })
@@ -81,7 +82,7 @@ export default function Changes({ diff }: { diff: string }) {
         <>
           <div className="flex items-center justify-between gap-3 mb-3">
             <select
-              className="min-w-0 flex-1 rounded-full border bg-panel font-mono h-8 px-2"
+              className="min-w-0 flex-1 rounded-lg border bg-panel font-mono h-8 px-2"
               aria-label="선택할 변경 파일"
               value={index}
               onChange={(e) => setIndex(Number(e.target.value))}
@@ -107,9 +108,15 @@ export default function Changes({ diff }: { diff: string }) {
 
 export function FileReader({ content }: { content: string }) {
   const theme = useTheme()
-  return <Editor theme={theme === 'dark' ? 'vs-dark' : 'vs'} height="calc(100vh - 180px)"
+  const name = 'reader-' + theme
+  function define() {
+    const background = readerColor(getComputedStyle(document.body).getPropertyValue('--color-panel'))
+    monaco.editor.defineTheme(name, { base: theme === 'dark' ? 'vs-dark' : 'vs', inherit: true,
+      rules: [], colors: background ? { 'editor.background': background, 'editorGutter.background': background } : {} })
+  }
+  return <Editor key={name} beforeMount={define} theme={name} height="100%"
     value={content} loading="파일 준비 중…" options={{
-      readOnly: true, domReadOnly: true, lineNumbers: 'on', automaticLayout: true,
+      readOnly: true, domReadOnly: true, fontSize: 12, lineHeight: 18, lineNumbers: 'on', automaticLayout: true,
       minimap: { enabled: false }, links: false, scrollBeyondLastLine: false,
     }} />
 }

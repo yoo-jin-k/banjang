@@ -15,7 +15,7 @@ type Props = {
   onAdd: (agents: ProjectAgents) => void
 }
 
-const field = 'my-1 h-8 w-full rounded-full border bg-panel px-2'
+const field = 'my-1 h-8 w-full rounded-lg border bg-panel px-2'
 const hint = 'text-xs text-muted'
 const presets = [
   ['sonnet', 'Claude sonnet (기본)'],

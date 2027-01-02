@@ -13,26 +13,31 @@ export function ProjectTestButton({ api, repo, inline }: Props) {
     queryFn: () => api.projectTests(repo),
     retry: false,
   })
-  if (query.error?.message.includes('Git 저장소 폴더를 골라 주세요.')) return null
+  if (!open && query.error?.message.includes('Git 저장소 폴더를 골라 주세요.'))
+    return inline ? null : <p className="text-muted">Git 저장소가 아닌 폴더입니다.</p>
   if (query.error && !open)
     return (
-      <Button size="sm" variant="ghost" onClick={() => void query.refetch()}>
-        {query.error.message} 설정 다시 조회
-      </Button>
+      <>
+        <span role="alert" className="text-failure">{query.error.message}</span>
+        <Button size="sm" variant="ghost" aria-label={repo + ' 다시 시도'}
+          disabled={query.isFetching} onClick={() => void query.refetch()}>
+          {query.isFetching ? '확인 중…' : '다시 시도'}
+        </Button>
+      </>
     )
   const data = query.data
   if (!data) return <span role="status">테스트 설정 확인 중…</span>
-  const label = inline
-    ? '테스트 설정 열기'
-    : !data.configured
-      ? '테스트 명령 정하기'
-      : data.command
-        ? '테스트: ' + data.command
-        : '테스트 없이 진행'
+  const label = inline ? '테스트 설정 열기' : data.configured ? '바꾸기' : '정하기'
   return (
     <>
-      <Button ref={trigger} size="sm" variant="ghost" title={label} onClick={() => setOpen(true)}>
-        <span className="max-w-56 truncate">{label}</span>
+      {!inline && (
+        <span className="min-w-0 flex-1 break-all" aria-live="polite">
+          {!data.configured ? '아직 정하지 않음' : data.command || '테스트 없이 진행'}
+        </span>
+      )}
+      <Button ref={trigger} size="sm" variant={inline ? 'ghost' : 'outline'}
+        aria-label={inline ? label : repo + ' 테스트 명령 ' + label} onClick={() => setOpen(true)}>
+        {label}
       </Button>
       {open && (
         <TestDialog
@@ -91,7 +96,7 @@ function TestDialog({ api, repo, data, close }: Props & { data: ProjectTests; cl
       >
         <header>
           <h2 id="project-tests-title" className="font-semibold">
-            저장소 테스트 설정
+            테스트 명령
           </h2>
           <p className="truncate text-xs text-muted" title={repo}>
             {repo}
@@ -104,12 +109,12 @@ function TestDialog({ api, repo, data, close }: Props & { data: ProjectTests; cl
             id="test-command"
             value={command}
             aria-describedby="test-help"
-            className="my-1 h-8 w-full rounded-full border bg-panel px-2"
+            className="my-1 h-8 w-full rounded-lg border bg-panel px-2"
             disabled={save.isPending}
             onChange={(event) => setCommand(event.target.value)}
           />
           <p id="test-help" className="text-xs text-muted">
-            npm test처럼 셸 연산자 없이 한 줄로 입력하세요. 종료 코드가 0이면 통과합니다.
+            예: npm test. 명령이 오류 없이 끝나면 통과예요. 셸 연산자는 쓸 수 없어요.
           </p>
         </div>
         <div>
@@ -118,15 +123,15 @@ function TestDialog({ api, repo, data, close }: Props & { data: ProjectTests; cl
             id="test-setup"
             value={setup}
             aria-describedby="setup-help"
-            className="my-1 h-8 w-full rounded-full border bg-panel px-2"
+            className="my-1 h-8 w-full rounded-lg border bg-panel px-2"
             disabled={save.isPending}
             onChange={(event) => setSetup(event.target.value)}
           />
           <p id="setup-help" className="text-xs text-muted">
-            이 앱이 깨끗한 작업 트리에서 구현 전과 매 테스트 전에 실행합니다.
+            테스트 전에 필요한 설치 명령이 있으면 적어 주세요.
           </p>
         </div>
-        <p>테스트 없이 진행하면 사람의 승인만으로 병합합니다.</p>
+        <p>테스트 없이 진행하면 자동 확인 없이 승인만으로 합쳐요.</p>
         {save.error && (
           <p role="alert" className="text-failure">
             {save.error.message}

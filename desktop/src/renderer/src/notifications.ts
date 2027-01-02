@@ -41,7 +41,7 @@ export async function notifyReply(chat: { id: string; title: string }, result: '
       body: result === 'failure' ? label + ' / 다시 시도를 눌러 주세요.' : label,
     })
   } catch {
-    // 알림을 보내지 못해도 답변과 자동 시작은 유지합니다.
+    // 알림을 보내지 못해도 답변과 작업 카드는 유지합니다.
   }
 }
 

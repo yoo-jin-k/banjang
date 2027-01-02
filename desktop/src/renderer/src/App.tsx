@@ -1,13 +1,18 @@
+import { ConversationMenu } from './ConversationMenu'
+import { BookOpen } from 'lucide-react'
+import { LibraryScreen, type LibraryActions } from './LibraryScreen'
+import { Dashboard } from './Dashboard'
+import { stages, stageIndex, stagePhase } from './stages'
 import { WebPanel } from './WebPanel'
 import { createNotifier, taskName } from './notifications'
 import { useNames } from './names'
 import { Revision, useRevision } from './Revision'
-import { revisionSeq, runDetailQuery } from './runDetailQuery'
+import { approvalDiffQuery, runDetailQuery } from './runDetailQuery'
 import { UsageButton } from './UsageButton'
-import { useRef, useEffect, useEffectEvent, useState, lazy, Suspense } from 'react'
-import { useQueries, useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useCallback, useRef, useEffect, useEffectEvent, useState, lazy, Suspense } from 'react'
+import { useQueries, useQuery, useMutation, useIsMutating, useQueryClient } from '@tanstack/react-query'
 import {
-  Settings as Gear,
+  LayoutGrid, Settings2 as Gear,
   PanelLeft,
   GitBranch,
   Plus,
@@ -19,10 +24,6 @@ import {
   GitMerge,
   RotateCw,
   X,
-  FileCode2,
-  ListChecks,
-  ScanSearch,
-  UserCheck,
   Terminal,
   AlertCircle,
   Clock3,
@@ -42,25 +43,17 @@ import {
 } from './api'
 import { useUI, selectRun, connect } from './store'
 
-import { AgentIcon } from './AgentIcon'
 import { AgentDialog, warnings, useAgentStatus } from './AgentDialog'
-import { activeConversation, useChat } from './chatStore'
+import { activeConversation, useChat, openConversation, closeTab, newConversation } from './chatStore'
 import { Chat, type DraftInput, MergeAlert, NextTaskNotice, Reports } from './Chat'
 
-import { Badge, DiscardButton, ResumeButton, StopButton, labels, date, useNow, workflowAgent } from './RunInfo'
-import { Settings } from './Settings'
-import { Projects } from './Projects'
-import { useBrowser, Preview } from './WorkspaceFiles'
-import { TaskPanel, type Scope } from './TaskPanel'
+import { Badge, runBadgeProps, DiscardButton, ResumeButton, StopButton, labels, date, useNow, workflowAgent } from './RunInfo'
+import { Settings, type Tab } from './Settings'
+import { Projects, useWorkers } from './Projects'
+import { useBrowser } from './WorkspaceFiles'
+import { TaskPanel, PanelTabs } from './TaskPanel'
 
 const Changes = lazy(() => import('./Changes'))
-const stages = [
-  ['implementing', '구현', FileCode2],
-  ['testing', '테스트', ListChecks],
-  ['reviewing', '검토', ScanSearch],
-  ['awaiting_approval', '승인 대기', UserCheck],
-  ['merging', '테스트 후 병합', GitMerge],
-] as const
 const eventLabels: Record<string, string> = {
   billing_check: '인증 확인',
   run_started: '실행 시작',
@@ -80,7 +73,7 @@ function Loading() {
     <div role="status" className="p-4 space-y-2 motion-safe:animate-pulse">
       <span className="sr-only">불러오는 중…</span>
       {[1, 2, 3].map((n) => (
-        <div key={n} className="h-8 bg-raised rounded-full last:w-2/3" />
+        <div key={n} className="h-8 bg-raised rounded-lg last:w-2/3" />
       ))}
     </div>
   )
@@ -101,11 +94,7 @@ function Failure({ error, retry }: { error: Error; retry: () => void }) {
 }
 function Flow({ detail }: { detail: Detail }) {
   const state = detail.state
-  const last = detail.events.findLast((e) => e.type === 'state_changed')?.payload.from
-  const index =
-    state === 'succeeded'
-      ? 5
-      : stages.findIndex(([key]) => key === (detail.run.finished_at ? last : state))
+  const index = stageIndex(detail.run, detail)
   return (
     <ol aria-label="실행 단계" className="flex items-start w-full">
       {stages.map(([key, title, Icon], i) => (
@@ -113,15 +102,7 @@ function Flow({ detail }: { detail: Detail }) {
           aria-current={!detail.run.stopped && state === key ? 'step' : undefined}
           key={key}
           className="stage"
-          data-phase={
-            i < index
-              ? 'done'
-              : i === index
-                ? detail.run.finished_at || detail.run.stopped
-                  ? 'stopped'
-                  : 'active'
-                : 'next'
-          }
+          data-phase={stagePhase(index, i, !!(detail.run.finished_at || detail.run.stopped))}
         >
           <span>{i < index ? <Check /> : <Icon />}</span>
           {title}
@@ -153,7 +134,7 @@ function RunDetail({ api, id }: { api: Api; id: string }) {
   }, [connection, id, cache, query.isSuccess, data?.run.finished_at])
   const [tab, setTab] = useState('진행')
   const waiting = data?.state === 'awaiting_approval'
-  const diff = useQuery({ queryKey: ['diff', id, revisionSeq(data)], queryFn: () => api.diff(id), enabled: waiting })
+  const diff = useQuery(approvalDiffQuery(api, id, data))
   const parents = dependencies(data)
   const results = useQueries({
     queries: parents.map(({ run_id }) => runDetailQuery(api, run_id, data?.state === 'created')),
@@ -260,10 +241,12 @@ function Decisions({
   id,
   detail,
   ready,
+  compact,
 }: {
   api: Api
   id: string
   detail: Detail
+  compact?: boolean
   ready: boolean
 }) {
   const waiting = detail.state === 'awaiting_approval'
@@ -279,7 +262,10 @@ function Decisions({
       modal.current?.querySelector('input')?.focus()
     }
   }, [open])
+  const mutationKey = ['decision', id]
+  const pending = useIsMutating({ mutationKey }) > 0
   const command = useMutation({
+    mutationKey,
     mutationFn: (action: Action) => api.action(id, action, reason.trim()),
     onSettled: async (result) => {
       await Promise.all([
@@ -298,25 +284,25 @@ function Decisions({
     trigger.current?.focus()
   }
   return (
-    <div className="max-w-1/2 min-w-0">
+    <div className={compact ? "min-w-0" : "max-w-1/2 min-w-0"}>
       {waiting && <NextTaskNotice api={api} id={id} />}
-      <div className="flex flex-wrap gap-2 justify-end">
+      <div className={"flex flex-wrap gap-2 justify-end " + (compact && waiting ? "flex-row-reverse [&>button]:h-9 [&>button]:grow [&>button]:px-2" : "")}>
         {waiting ? (
           <>
             <Button
               aria-label="승인하고 병합하기"
               title="승인하면 현재 브랜치에 병합됩니다"
-              disabled={!ready || command.isPending || revision.blocked}
+              disabled={!ready || pending || revision.blocked}
               onClick={() => command.mutate('approve')}
             >
               <GitMerge />
               승인
             </Button>
-            <Revision detail={detail} api={api} id={id} disabled={command.isPending || open} control={revision} />
+            <Revision detail={detail} api={api} id={id} disabled={pending || open} control={revision} />
             <Button
               ref={trigger}
               variant="destructive"
-              disabled={command.isPending || revision.blocked}
+              disabled={pending || revision.blocked}
               onClick={() => setOpen(true)}
             >
               <X />
@@ -360,7 +346,7 @@ function Decisions({
                   <label htmlFor="reason">거절 사유</label>
                   <input
                     id="reason"
-                    className="w-full h-8 rounded-full border bg-panel px-2 mt-2 mb-4"
+                    className="w-full h-8 rounded-lg border bg-panel px-2 mt-2 mb-4"
                     required
                     value={reason}
                     onChange={(e) => setReason(e.target.value)}
@@ -399,7 +385,7 @@ function Decisions({
           <Button
             size="sm"
             variant="ghost"
-            disabled={command.variables === 'approve' && !ready}
+            disabled={pending || (command.variables === 'approve' && !ready)}
             onClick={() => {
               if (command.variables === 'reject') {
                 command.reset()
@@ -508,11 +494,97 @@ function Events({ events }: { events: Detail['events'] }) {
     </ol>
   )
 }
+type Activity = ReturnType<typeof useWorkers>
+
+function ChatTabs({ activity, visible, show }: { activity: Activity; visible: boolean; show: () => void }) {
+  const worker = useNames(state => state.worker)
+  const { openIds, activeId } = useChat()
+  const strip = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const list = strip.current
+    const selected = list?.querySelector<HTMLElement>('[data-active="true"]')
+    if (!list || !selected) return
+    const reveal = () => selected.scrollIntoView?.({ inline: 'nearest', block: 'nearest' })
+    reveal()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(reveal)
+    observer.observe(list)
+    observer.observe(selected)
+    return () => observer.disconnect()
+  }, [activeId, openIds, visible])
+  function select(id: string) {
+    openConversation(id)
+    show()
+  }
+  function focusActive() {
+    queueMicrotask(() => document.getElementById('tab-' + useChat.getState().activeId)?.focus())
+  }
+  function close(id: string) {
+    if (openIds.length < 2) return
+    closeTab(id)
+    focusActive()
+  }
+  return <>
+    <div ref={strip} role="tablist" aria-label="열린 대화" className="ml-2 flex min-w-0 gap-1 overflow-x-auto [scrollbar-width:none]">
+      {openIds.map((id, index) => {
+        const { chat, waiting, busy } = activity.get(id)!
+        const selected = visible && activeId === id
+        const label = chat.kind === 'worker' ? worker + ' ' + chat.title : chat.title
+        const status = (waiting ? ' 승인 대기' : '') + (busy ? ' 진행 중' : '')
+        return <div key={id} data-active={activeId === id}
+          className={'group flex shrink-0 items-center rounded-lg hover:bg-raised ' + (selected ? 'bg-raised' : '')}>
+          <button role="tab" id={'tab-' + id} aria-selected={selected} tabIndex={activeId === id ? 0 : -1}
+            className="flex h-7 items-center gap-1 px-2" title={label} aria-label={label + status}
+            onClick={() => select(id)} onKeyDown={event => {
+              if (event.key === 'Delete') close(id)
+              else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+                select(openIds[(index + (event.key === 'ArrowLeft' ? -1 : 1) + openIds.length) % openIds.length])
+                focusActive()
+              } else return
+              event.preventDefault()
+            }}>
+            {status && <span className={'size-2 rounded-full ' + (waiting ? 'bg-waiting' : 'bg-running')} />}
+            <span className="max-w-36 truncate">{chat.title}</span>
+          </button>
+          {openIds.length > 1 && <button aria-label={chat.title + ' 탭 닫기'} onClick={() => close(id)}
+            className={'grid size-6 place-items-center ' + (selected ? '' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100')}>
+            <X size={16} />
+          </button>}
+        </div>
+      })}
+    </div>
+    <ConversationMenu label="새 대화 탭" choose={kind => { newConversation(undefined, undefined, false, kind); show() }} />
+  </>
+}
+
+function ApprovalNotice({ activity, show }: { activity: Activity; show: () => void }) {
+  const names = useNames()
+  const active = useChat(state => state.activeId)
+  const waiting = [...activity.values()].flatMap(({ chat, rows }) =>
+    chat.id === active ? [] : rows.filter(row => row.waiting).map(row => ({ chat, time: row.time })))
+    .sort((a, b) => Date.parse(b.time) - Date.parse(a.time))
+  if (!waiting.length) return null
+  const { chat } = waiting[0]
+  const lead = names[chat.kind ?? 'lead']
+  const last = lead.charCodeAt(lead.length - 1)
+  const particle = last >= 0xac00 && last <= 0xd7a3 && (last - 0xac00) % 28 ? '이' : '가'
+  return <div role="status" className="flex items-center gap-1 text-xs text-muted mb-2">
+    <span className="size-2 shrink-0 rounded-full bg-waiting" />
+    <span className="min-w-0 truncate" title={chat.title}>{chat.title}</span>
+    <span className="max-w-[70%] truncate">{lead}{particle} 승인을 기다리고 있습니다</span>
+    {waiting.length > 1 && <span className="shrink-0">외 {waiting.length - 1}개</span>}
+    <Button size="sm" variant="ghost" className="ml-auto" onClick={() => { openConversation(chat.id); show() }}>보기</Button>
+  </div>
+}
+
 export function Workspace({ api }: { api: Api }) {
   const cache = useQueryClient()
-  const [screen, changeScreen] = useState<'대화' | '실행' | '화면' | 'AI 연결'>('대화')
+  const [screen, changeScreen] = useState<'대화' | '실행' | '전체 작업' | '지침함' | Tab>('대화')
   const inChat = screen === '대화'
-  const settings = screen === '화면' || screen === 'AI 연결'
+  const dashboard = screen === '전체 작업'
+  const library = screen === '지침함'
+  const libraryActions = useRef<LibraryActions>(null)
+  const settings = !library && !dashboard && screen !== '대화' && screen !== '실행'
   const [collapsed, setCollapsed] = useState(false)
   const collapseTrigger = useRef<HTMLButtonElement>(null)
   const [search, setSearch] = useState('')
@@ -521,22 +593,18 @@ export function Workspace({ api }: { api: Api }) {
   const draftInput = useRef<DraftInput>(null)
   const [chatActions, setChatActions] = useState<HTMLDivElement | null>(null)
   const [width, setWidth] = useState(window.innerWidth)
-  const [fileFirst, setFileFirst] = useState(true)
+  const [large, setLarge] = useState(false)
   const [panel, setPanel] = useState(() => window.innerWidth >= 1200)
   useEffect(() => {
     function resize() {
       setWidth(window.innerWidth)
-      if (!settings && window.innerWidth < 1200) setPanel(false)
     }
     window.addEventListener('resize', resize)
     return () => window.removeEventListener('resize', resize)
-  }, [settings])
-  const { messages, id: chatId, repo } = useChat(activeConversation)
+  }, [])
+  const { id: chatId, repo } = useChat(activeConversation)
   const [web, setWeb] = useState<{ chatId: string; url: string }>()
   if (web && web.chatId !== chatId) setWeb(undefined)
-  const [selection, setSelection] = useState<{ chatId: string; scope: Scope }>()
-  if (selection && selection.chatId !== chatId) setSelection(undefined)
-  const scope = selection?.scope ?? (messages.some(turn => turn.cards.some(card => card.runId)) ? '이 대화' : '전체')
   const selected = useUI((s) => s.selected)
   const list = useQuery({ queryKey: ['runs'], queryFn: api.list })
   const current = selected ?? list.data?.[0]?.id
@@ -557,6 +625,11 @@ export function Workspace({ api }: { api: Api }) {
     },
   })
 
+  function refreshRuns() {
+    void list.refetch()
+    void cache.invalidateQueries({ queryKey: ['status'] })
+  }
+
   function chooseWorkflow(event: React.MouseEvent<HTMLButtonElement>) {
     setScreen('실행')
     trigger.current = event.currentTarget
@@ -565,13 +638,13 @@ export function Workspace({ api }: { api: Api }) {
 
   function view(id: string) {
     selectRun(id)
-    if (window.innerWidth < 1200) setPanel(false)
+    if (overlay && (!dashboard || width < 1020)) setPanel(false)
     setScreen('실행')
   }
   const openChat = useEffectEvent((id: string) => {
     if (!useChat.getState().conversations.some(chat => chat.id === id)) return
-    useChat.setState({ activeId: id })
-    setScreen('대화')
+    openConversation(id)
+    showChat()
   })
   const openRun = useEffectEvent((id: string) => view(id))
   const latestList = useEffectEvent(() => api.list())
@@ -614,27 +687,37 @@ export function Workspace({ api }: { api: Api }) {
   }, [])
   const runs = list.data ?? []
   const byId = new Map(runs.map((run) => [run.id, run]))
-  const available = width - 48 - (collapsed ? 0 : 268)
-  const center = available - (panel && width > 1200 ? 320 : 0)
-  function showPreview(pair: boolean) {
-    setFileFirst(true)
-    if (width <= 1200 || (pair && center < 840 && available >= 840)) setPanel(false)
-  }
-  const browser = useBrowser(api, runs, chatId, repo, inChat ? undefined : current,
-    panel && !settings, kind => {
-      setWeb(undefined)
-      showPreview(inChat && kind === 'file')
-    })
-  const paired = inChat && (!!web || browser.opened?.kind === 'file')
-  const compact = paired && center < 840
-  const chat = inChat && (!browser.opened || paired)
-  const chatVisible = chat && !(compact && fileFirst)
+  const activity = useWorkers(api, byId)
+  const available = width - 56 - (collapsed ? 0 : 232)
+  const overlay = available < 800
+  const shown = panel && !settings && !dashboard && !library
+  const panelWidth = Math.min(width - 360, available - 400, Math.round(540 + (width - 1280) * .35))
+  const normal = overlay ? Math.min(available, width - 360, 480) : panelWidth
+  const chatVisible = inChat && !(shown && large)
+  const browser = useBrowser(api, runs, chatId, repo, screen === '실행' ? current : undefined, shown)
+  const { setTab } = browser
+  const openWeb = useCallback((url: string) => {
+    setTab(4)
+    setWeb({ chatId, url })
+    setPanel(true)
+  }, [chatId, setTab])
+  const rows = inChat ? activity.get(chatId)?.rows : undefined
   function setScreen(next: typeof screen) {
-    browser.close()
+    if (next !== '전체 작업' && !(dashboard && next === '대화')) setLarge(false)
     changeScreen(next)
   }
-  const title = chat ? '대화' : browser.opened?.path ??
-    (settings ? '설정' : (current && byId.get(current)?.task) ?? '실행')
+  function showChat() {
+    if (overlay && !dashboard) setPanel(false)
+    setSearch('')
+    setScreen('대화')
+  }
+  function closePanel() {
+    setLarge(false)
+    setPanel(false)
+    if (inChat) queueMicrotask(() => draftInput.current?.focus())
+  }
+  const title = settings ? '설정' : (current && byId.get(current)?.task) ?? '실행'
+  const dimensions = { '--panel-width': normal + 'px', '--available': available + 'px' } as React.CSSProperties
   const collapseButton = (
     <Button
       size="icon"
@@ -665,69 +748,84 @@ export function Workspace({ api }: { api: Api }) {
   return (
     <>
       <Reports api={api} runs={runs} />
-      <div className="relative flex min-h-0 flex-1">
+      <div style={dimensions} className="window-bar flex items-center border-b bg-panel">
+        <div className="flex h-full w-[288px] shrink-0 items-center justify-between bg-baseplate pl-20 pr-2">
+          <strong>반장</strong>{!library && !dashboard && collapseButton}
+        </div>
+        <ChatTabs activity={activity} visible={inChat} show={showChat} />
+        <div className="flex-1" />
+        {shown && <PanelTabs browser={browser} count={rows?.length ?? runs.length}
+          large={large} toggle={() => setLarge(!large)} close={closePanel} />}
+        {!library && !dashboard && !settings && !panel && <Button size="icon" variant="ghost" aria-expanded={false}
+          aria-label="작업 패널 열기" onClick={() => setPanel(true)}><PanelRight /></Button>}
+      </div>
+      <div style={dimensions} className="relative flex min-h-0 flex-1" data-overlay={overlay} data-large={large}>
         <nav
           aria-label="화면 선택"
-          className="flex flex-col items-center w-12 shrink-0 gap-2 py-3 border-r"
+          className="flex flex-col items-center w-14 shrink-0 gap-1 py-2 border-r"
         >
-          {(['대화', '실행'] as const).map((name, index) => (
+          {(['전체 작업', '대화', '지침함'] as const).map((name, index) => (
             <Button
               key={name}
               title={name}
               aria-label={name}
               size="icon"
               variant="ghost"
-              className="border border-transparent aria-pressed:border-primary aria-pressed:bg-raised aria-pressed:text-ink [&_svg]:size-[18px]"
-              aria-pressed={screen === name}
+              className="w-full h-12 flex-col gap-1 px-0 text-[11px] aria-pressed:bg-raised aria-pressed:text-ink"
+              aria-pressed={screen === name || (index === 0 && screen === '실행')}
               onClick={() => setScreen(name)}
             >
-              {index === 0 ? <MessageSquare /> : <ListChecks />}
+              {index === 0 ? <LayoutGrid /> : index === 1 ? <MessageSquare /> : <BookOpen />}<span>{name}</span>
             </Button>
           ))}
           <div ref={setChatActions} />
-          {collapsed && collapseButton}
           <Button size="icon" variant="ghost" className="mt-auto aria-pressed:bg-raised"
             title="설정" aria-label="설정" aria-pressed={settings} onClick={() => setScreen('화면')}>
             <Gear />
           </Button>
         </nav>
-        <Projects ref={addProject} api={api} collapsed={collapsed} collapse={!collapsed && collapseButton} search={search}
-          setSearch={setSearch} visible={chat} show={() => setScreen('대화')} runs={byId} />
-        <main className="flex flex-col min-w-0 flex-1 bg-panel">
-          <div className="flex items-center justify-between gap-3 px-3 h-10 shrink-0 border-b">
-            {!chat && <Button size="sm" variant="ghost" onClick={() => setScreen('대화')}>대화로 돌아가기</Button>}
-            <span title={title} className="truncate rounded-full font-heading bg-raised px-3 py-1 font-semibold">
+        <Projects ref={addProject} api={api} collapsed={library || dashboard || collapsed} search={search}
+          view={view} current={screen === '실행' ? current : undefined}
+          setSearch={setSearch} visible={inChat} show={showChat} activity={activity} />
+        <main inert={shown && large} className="flex flex-col min-w-0 flex-1 bg-panel">
+          {!library && !dashboard && !inChat && <div className="flex items-center justify-between gap-3 px-3 h-10 shrink-0 border-b">
+            <Button size="sm" variant="ghost" onClick={() => setScreen('대화')}>대화로 돌아가기</Button>
+            {screen === '실행' && <Button size="sm" variant="ghost" onClick={() => setScreen('전체 작업')}>전체 작업으로</Button>}
+            <span title={title} className="truncate rounded-lg font-heading bg-raised px-3 py-1 font-semibold">
               {title}
             </span>
-            {compact && <div className="flex gap-1">
-              <Button size="sm" variant="outline" aria-pressed={!fileFirst}
-                onClick={() => setFileFirst(false)}>대화</Button>
-              <Button size="sm" variant="outline" aria-pressed={fileFirst}
-                onClick={() => setFileFirst(true)}>{web ? '웹' : '파일'}</Button>
+            {!settings && <div className="flex">{newRun}
+              <Button aria-label="새로고침하기" size="icon" variant="ghost" onClick={refreshRuns}><RotateCw /></Button>
             </div>}
-            {!settings && !panel && <Button size="icon" variant="ghost" aria-expanded={false}
-              aria-label="작업 패널 열기" onClick={() => setPanel(true)}><PanelRight /></Button>}
-          </div>
-          {browser.showNotice && <p role="status" className="p-2">{browser.notice}</p>}
-          <div hidden={!chat && !browser.opened} className="flex min-h-0 min-w-0 flex-1">
-            <div hidden={!chatVisible} className={'min-w-0 min-h-0 flex-1' + (paired && !compact ? ' border-r' : '')}>
+          </div>}
+          <LibraryScreen ref={libraryActions} visible={library} narrow={width < 1020} />
+          {dashboard && <Dashboard narrow={width < 1020} api={api} runs={runs} Decisions={Decisions}
+            start={chooseWorkflow} starting={start.isPending} refresh={refreshRuns}
+            notice={list.isPending ? <Loading /> : list.error ? <Failure error={list.error} retry={list.refetch} /> : null}
+            history={() => setScreen('실행')} view={view}
+            chat={id => { openConversation(id); showChat() }} />}
+          {!library && !dashboard && browser.showNotice && <p role="status" className="p-2">{browser.notice}</p>}
+          <div hidden={!chatVisible} className="min-w-0 min-h-0 flex-1">
               <Chat
+                manageLibrary={kind => { setScreen('지침함'); libraryActions.current?.show(kind) }}
                 addProject={trigger => addProject.current?.(trigger)}
                 ref={draftInput}
                 key={chatId}
                 api={api}
                 visible={chatVisible}
-                fileOpen={paired}
-                openWeb={url => {
-                  browser.close()
-                  setWeb({ chatId, url })
-                  showPreview(true)
+                previewOpen={shown && (browser.tab === 4 || !!browser.opened)}
+                openChanges={id => {
+                  const run = byId.get(id)
+                  if (!run || run.finished_at || run.repo !== repo) return view(id)
+                  browser.choose(id)
+                  browser.setTab(2)
+                  setPanel(true)
                 }}
+                openWeb={openWeb}
                 actions={chatActions}
-                show={() => {
-                  setSearch('')
-                  setScreen('대화')
-                }}
+                show={showChat}
+                runs={byId}
+                notice={<ApprovalNotice activity={activity} show={showChat} />}
                 renderStatus={(id, ordered) => {
                   const run = byId.get(id)
                   return run && chatVisible && <RunBadge api={api} run={run} ordered={ordered} />
@@ -735,32 +833,8 @@ export function Workspace({ api }: { api: Api }) {
                 view={view}
               />
             </div>
-            {web && <WebPanel request={web} visible={inChat && (!compact || fileFirst)}
-              close={() => {
-                setWeb(undefined)
-                queueMicrotask(() => draftInput.current?.focus())
-              }} />}
-            {browser.opened && (
-              <div hidden={compact && !fileFirst}
-                className="flex flex-col flex-1 min-h-0 min-w-0">
-                {paired && <div className="flex items-center justify-between gap-2 border-b px-4 py-1">
-                  <span className="truncate" title={browser.opened.path}>{browser.opened.path}</span>
-                  <Button size="icon" variant="ghost" aria-label="파일 닫기" onClick={() => {
-                    browser.close()
-                    queueMicrotask(() => draftInput.current?.focus())
-                  }}><X /></Button>
-                </div>}
-                <Preview browser={browser} chatRepo={repo} insert={message => {
-                  if (!draftInput.current?.append(message)) return false
-                  if (paired) setFileFirst(false)
-                  else setScreen('대화')
-                  return true
-                }} />
-              </div>
-            )}
-          </div>
           <Settings api={api} tab={settings ? screen : null} select={setScreen} />
-          {!browser.opened && screen === '실행' && start.error && (
+          {screen === '실행' && start.error && (
             <div role="alert" className="flex items-center gap-2 text-failure p-2 border-b">
               <span className="truncate" title={start.error.message}>
                 {start.error.message}
@@ -770,7 +844,7 @@ export function Workspace({ api }: { api: Api }) {
               </Button>
             </div>
           )}
-          {!browser.opened && screen === '실행' &&
+          {screen === '실행' &&
             (list.isPending ? (
               <Loading />
             ) : list.error ? (
@@ -793,15 +867,20 @@ export function Workspace({ api }: { api: Api }) {
               current && <RunDetail key={current} api={api} id={current} />
             ))}
         </main>
-        {!settings && panel && (
-          <TaskPanel browser={browser} api={api} runs={runs} pending={list.isPending} error={list.isError}
-            current={inChat ? undefined : current} view={view} close={() => setPanel(false)}
-            scope={scope} select={scope => setSelection({ chatId, scope })} newRun={newRun}
-            refresh={() => {
-              void list.refetch()
-              void cache.invalidateQueries({ queryKey: ['status'] })
-            }} />
-        )}
+        <TaskPanel visible={shown} browser={browser} api={api} runs={runs} pending={list.isPending} error={list.isError}
+          current={inChat ? undefined : current} view={view} rows={rows} chatRepo={repo}
+          insert={message => {
+            if (!draftInput.current?.append(message)) return false
+            showChat()
+            return true
+          }}>
+          {web && <WebPanel request={web} visible={shown && browser.tab === 4}
+            close={() => {
+              setWeb(undefined)
+              showChat()
+              queueMicrotask(() => draftInput.current?.focus())
+            }} />}
+        </TaskPanel>
       </div>
       {workflow && (
         <AgentDialog
@@ -822,9 +901,7 @@ function RunBadge({ api, run, ordered }: {
   api: Api; run: Run; ordered?: boolean
 }) {
   const detail = useQuery(runDetailQuery(api, run.id, !run.finished_at)).data
-  return <Badge stopped={!run.finished_at && (detail?.run.stopped ?? run.stopped)}
-    ordered={ordered || !!dependencies(detail).length}
-    state={run.finished_at ? run.status : (detail?.state ?? run.status)} />
+  return <Badge {...runBadgeProps(run, detail, ordered)} />
 }
 
 function StatusBar({ api, open }: { api?: Api; open?: () => void }) {
@@ -836,7 +913,6 @@ function StatusBar({ api, open }: { api?: Api; open?: () => void }) {
       role="status"
       className="flex items-center shrink-0 h-[26px] border-t bg-baseplate px-3 gap-4 text-xs text-muted"
     >
-      <UsageButton api={api} online={online} port={connection?.port} />
       {api &&
         (status.error ? (
           <button className="text-waiting" onClick={() => status.refetch()}>
@@ -847,30 +923,20 @@ function StatusBar({ api, open }: { api?: Api; open?: () => void }) {
         ) : !agents.length ? (
           <span className="text-waiting">인증 방식 확인 필요</span>
         ) : (
-          agents.map(({ agent, method, detail, path }) => {
-            const warning = method === 'subscription' ? null : warnings[method]
-            const label = agent + ' ' + (warning ?? '구독')
-            return (
-              <button
-                onClick={open}
-                key={agent}
-                aria-label={label}
-                title={[label, detail, path].filter(Boolean).join('\n')}
-                className={'inline-flex min-w-[24px] items-center justify-center gap-1 hover:underline ' + (
-                  method === 'subscription'
-                    ? 'text-muted'
-                    : method === 'unknown'
-                      ? 'text-waiting'
-                      : 'text-failure'
-                )}
-              >
-                <AgentIcon agent={agent} />
-                {warning && <span className="truncate">{warning}</span>}
-              </button>
-            )
-          })
+          null
         ))}
-      <span className="ml-auto font-mono">포트 {connection?.port ?? '—'}</span>
+      {(['claude','codex'] as const).map(agent => {
+        const item = agents.find(a => a.agent === agent)
+        const warning = item && item.method !== 'subscription' ? warnings[item.method] : undefined
+        const label = agent + ' ' + (warning ?? (item ? '구독' : '사용량'))
+        return <UsageButton key={agent} api={api} port={connection?.port} online={online}
+          agent={agent} label={label} warning={warning} settings={open}
+          title={[label, item?.detail, item?.path].filter(Boolean).join('\n')} />
+      })}
+      <span title={'포트 ' + (connection?.port ?? '—')} className={'ml-auto ' +
+        (!api ? 'text-failure' : online ? 'text-muted' : 'text-waiting')}>
+        {!api ? '엔진 끊김' : online ? '엔진 연결됨' : '엔진 재연결 중'}
+      </span>
     </footer>
   )
 }
@@ -888,7 +954,7 @@ export default function App() {
   useEffect(() => {
     if (!connection) return
     const refresh = (id?: string) => {
-      void cache.invalidateQueries({ queryKey: ['workspace'] })
+      void cache.invalidateQueries({ queryKey: ['workspace'], predicate: query => query.queryKey[3] !== 'changes' || !query.queryKey[2] })
       void cache.invalidateQueries({ queryKey: ['runs'] })
       if (id) {
         void cache.invalidateQueries({ queryKey: ['detail', id] })
@@ -921,9 +987,10 @@ export default function App() {
   if (error)
     return (
       <>
+        <div className="window-bar" />
         <Failure error={new Error(error)} retry={connect} />
         <StatusBar />
       </>
     )
-  return connection ? <Workspace api={createApi(connection)} /> : <Loading />
+  return connection ? <Workspace api={createApi(connection)} /> : <><div className="window-bar" /><Loading /></>
 }

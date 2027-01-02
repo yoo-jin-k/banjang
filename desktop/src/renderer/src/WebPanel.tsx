@@ -37,6 +37,7 @@ export function WebPanel({ request, visible, close }: {
       const rect = element.getBoundingClientRect()
       const covered = document.querySelector('dialog[open], [role="dialog"], [role="menu"]') ||
         [...document.querySelectorAll('aside, [data-floating]')].some(menu => {
+          if (menu.contains(element)) return false
           const box = menu.getBoundingClientRect()
           return box.left < rect.right && box.right > rect.left && box.top < rect.bottom && box.bottom > rect.top
         })

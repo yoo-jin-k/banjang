@@ -1,3 +1,4 @@
+import type { Item } from './libraryRules'
 export type ProposedTask = { id: string; depends_on?: string[]; task: string; title?: string | null; branch?: string | null }
 
 export interface Connection {
@@ -16,7 +17,18 @@ export type WebState = {
   loading: boolean
   failure?: 'connection' | 'page' | 'crash'
 }
+export type LibrarySnapshot = { items: Item[]; defaults: Item[] | null; revision: string; warning: string }
+export type Backup = { name: string; time: number; guide: number; template: number; skill: number }
 export interface Bridge {
+  library: {
+    load: (legacy: string | null | undefined) => Promise<LibrarySnapshot>
+    save: (items: Item[], revision: string) => Promise<string>
+    list: () => Promise<Backup[]>
+    preview: (name: string) => Promise<Item[]>
+    folder: () => Promise<void>
+    importFile: () => Promise<Item[] | null>
+    exportFile: (revision: string) => Promise<boolean>
+  }
   openWeb: (url: string) => Promise<void>
   webAction: (action: WebAction) => Promise<void>
   webBounds: (bounds: WebBounds | null) => Promise<void>

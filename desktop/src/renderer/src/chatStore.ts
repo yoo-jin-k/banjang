@@ -1,11 +1,17 @@
+import { readInterview, readSkills, type Interview } from './interview'
 import { create } from 'zustand'
 import { createJSONStorage, persist } from 'zustand/middleware'
 import { type ProposedTask, chatIdPattern, validChatPath } from '../../shared'
 import type { AgentChoice, ChatMessage, ChatFile, ContextUsage } from './api'
 
-export type Card = ProposedTask & { agent: AgentChoice; reviewer?: AgentChoice | null; runId?: string; reportedSeq?: number; dispatchError?: string }
+export function folder(path: string, includeParent = false) {
+  return path.split('/').filter(Boolean).slice(includeParent ? -2 : -1).join('/') || '/'
+}
+
+export type Card = ProposedTask & { planned?: boolean; skills?: string[]; agent: AgentChoice; reviewer?: AgentChoice | null; runId?: string; reportedSeq?: number; dispatchError?: string }
 export type Turn = ChatMessage & {
   cards: Card[]
+  interview?: Interview|null
   files?: ChatFile[]
   kind?: 'report'
   source?: number
@@ -21,19 +27,19 @@ type Content = {
   context?: ContextUsage
   worker: AgentChoice
   reviewer: AgentChoice | null
-  auto: boolean
   repo: string
   path: string
   lead: AgentChoice
   messages: Turn[]
 }
 export const defaultAgent: AgentChoice = { kind: 'claude', model: 'sonnet' }
-export type Conversation = Content & { id: string; title: string; customTitle?: string; createdAt: string; updatedAt: string }
+export type Conversation = Content & { kind?: 'worker'; id: string; title: string; customTitle?: string; createdAt: string; updatedAt: string }
 export type ProjectAgents = Pick<Content, 'lead' | 'worker'>
 type History = {
   projectAgents: Record<string, ProjectAgents>
   projects: string[]
   conversations: Conversation[]
+  openIds: string[]
   activeId: string
 }
 
@@ -53,16 +59,16 @@ function conversationTitle(messages: Turn[], value: unknown) {
 }
 
 function createConversation({
-  worker = defaultAgent, reviewer = null, auto = false, repo = '', path = '', lead = defaultAgent, messages = [],
+  worker = defaultAgent, reviewer = null, repo = '', path = '', lead = defaultAgent, messages = [],
 }: Partial<Content> = {}): Conversation {
   const now = new Date().toISOString()
   return {
-    contextStart: 0, worker, reviewer, auto, repo, path, lead, messages, id: crypto.randomUUID(),
+    contextStart: 0, worker, reviewer, repo, path, lead, messages, id: crypto.randomUUID(),
     title: titleOf(messages), createdAt: now, updatedAt: now,
   }
 }
 
-function history(items: Conversation[], selected?: string, saved?: unknown): Omit<History, 'projectAgents'> {
+function history(items: Conversation[], selected?: string, saved?: unknown, tabs: string[] = []): Omit<History, 'projectAgents'> {
   const conversations = items.length
     ? items.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 50)
     : [createConversation()]
@@ -73,7 +79,9 @@ function history(items: Conversation[], selected?: string, saved?: unknown): Omi
   for (const item of [...conversations].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))) {
     if (valid(item.repo)) projects.add(item.repo)
   }
-  return { conversations, activeId, projects: [...projects] }
+  const openIds = tabs.filter(id => conversations.some(item => item.id === id))
+  if (!openIds.includes(activeId)) openIds.push(activeId)
+  return { conversations, openIds, activeId, projects: [...projects] }
 }
 
 function validAgent(agent: AgentChoice) {
@@ -126,7 +134,7 @@ function restore(value: unknown): Content | null {
           /^[a-z0-9][a-z0-9-]{0,31}$/.test(card.id) &&
           (card.title == null || typeof card.title === 'string') &&
           typeof card.task === 'string' &&
-          card.task.length <= 4000 &&
+          [...card.task].length <= 4000 &&
           validAgent(card.agent) &&
           (card.reviewer == null || validAgent(card.reviewer)) &&
           (card.dispatchError === undefined || typeof card.dispatchError === 'string') &&
@@ -147,16 +155,20 @@ function restore(value: unknown): Content | null {
     repo, path, lead,
     reviewer: data.reviewer && validAgent(data.reviewer) ? data.reviewer : null,
     worker: validAgent(data.worker) ? data.worker : defaultAgent,
-    auto: data.auto !== false,
     messages: messages.map((turn) => {
-      const cards = turn.cards.map((card) =>
-        card.branch == null || typeof card.branch === 'string' ? card : { ...card, branch: null })
-      if (turn.files === undefined) return { ...turn, cards }
+      const cards = turn.cards.map(card => ({
+        ...card,
+        ...(card.skills === undefined ? {} : {skills:readSkills(card.skills)}),
+        ...(card.planned === undefined ? {} : {planned:card.planned === true}),
+        branch:card.branch == null || typeof card.branch === 'string' ? card.branch : null,
+      }))
+      const interview = turn.interview === undefined ? undefined : readInterview(turn.interview)
+      if (turn.files === undefined) return { ...turn, cards, interview }
       const files = turn.role === 'assistant' && Array.isArray(turn.files)
         ? turn.files.slice(0, 50).filter((file) =>
             validChatPath(file?.path) && Number.isSafeInteger(file.size) && file.size >= 0)
         : []
-      return { ...turn, cards, files }
+      return { ...turn, cards, files, interview }
     }),
   }
 }
@@ -177,12 +189,15 @@ function restoreHistory(value: unknown) {
           )) continue
       seen.add(item.id)
       valid.push({
-        ...content, id: item.id, ...conversationTitle(content.messages, item.customTitle),
+        ...content, kind: item.kind === 'worker' ? 'worker' : undefined, id: item.id, ...conversationTitle(content.messages, item.customTitle),
         createdAt: item.createdAt, updatedAt: item.updatedAt,
       })
     }
   }
   const restored = history(valid, data?.activeId, data?.projects)
+  const tabs = data?.openIds
+  if (Array.isArray(tabs) && tabs.includes(restored.activeId) && new Set(tabs).size === tabs.length &&
+      tabs.every(id => restored.conversations.some(item => item.id === id))) restored.openIds = tabs
   const projectAgents: History['projectAgents'] = {}
   for (const repo of restored.projects) {
     const pair = data?.projectAgents?.[repo]
@@ -242,15 +257,42 @@ export function activeConversation(state: History) {
   return state.conversations.find((item) => item.id === state.activeId)!
 }
 
-export function newConversation(repo = activeConversation(useChat.getState()).repo, defaults?: ProjectAgents, attach = false) {
+export const drafts = new Map<string, string>()
+
+useChat.subscribe(({ conversations }) => {
+  for (const id of drafts.keys()) {
+    if (!conversations.some(chat => chat.id === id)) drafts.delete(id)
+  }
+})
+
+export function openConversation(id: string) {
+  const state = useChat.getState()
+  if (state.conversations.some(chat => chat.id === id))
+    useChat.setState(history([...state.conversations], id, state.projects, state.openIds))
+}
+
+function withoutTab({ openIds, activeId }: History, id: string) {
+  const index = openIds.indexOf(id)
+  const tabs = openIds.filter(tab => tab !== id)
+  return { tabs, selected: activeId === id ? tabs[index] ?? tabs[index - 1] : activeId }
+}
+
+export function closeTab(id: string) {
+  const state = useChat.getState()
+  if (state.openIds.length <= 1) return
+  const { tabs, selected } = withoutTab(state, id)
+  useChat.setState(history([...state.conversations], selected, state.projects, tabs))
+}
+
+export function newConversation(repo = activeConversation(useChat.getState()).repo, defaults?: ProjectAgents, attach = false, kind?: Conversation['kind']) {
   const state = useChat.getState()
   const current = activeConversation(state)
-  const empty = state.conversations.find((item) => item.repo === repo && !item.messages.length && !item.customTitle)
+  const empty = state.conversations.find((item) => item.kind === kind && item.repo === repo && !drafts.has(item.id) && !item.messages.length && !item.customTitle)
   if (empty) {
-    useChat.setState({ activeId: empty.id })
+    openConversation(empty.id)
     return
   }
-  if (attach && !current.repo && !current.messages.length && !current.customTitle) {
+  if (attach && current.kind === kind && !current.repo && !current.messages.length && !current.customTitle) {
     updateConversation(current.id, { ...(defaults ?? state.projectAgents[repo]), repo, path: '' })
     if (defaults) useChat.setState({ projectAgents: { ...state.projectAgents, [repo]: defaults } })
     return
@@ -258,8 +300,9 @@ export function newConversation(repo = activeConversation(useChat.getState()).re
   const next = createConversation({
     ...current, ...(defaults ?? state.projectAgents[repo]), repo, path: current.repo === repo ? current.path : '', messages: [],
   })
+  next.kind = kind
   useChat.setState({
-    ...history([next, ...state.conversations], next.id, state.projects),
+    ...history([next, ...state.conversations], next.id, state.projects, state.openIds),
     projectAgents: defaults ? { ...state.projectAgents, [repo]: defaults } : state.projectAgents,
   })
 }
@@ -281,9 +324,9 @@ export function renameConversation(id: string, value: string) {
 }
 
 export function deleteConversation(id: string) {
-  useChat.setState(({ conversations, activeId, projects }) =>
-    history(conversations.filter((item) => item.id !== id), activeId, projects),
-  )
+  const state = useChat.getState()
+  const { tabs, selected } = withoutTab(state, id)
+  useChat.setState(history(state.conversations.filter(item => item.id !== id), selected, state.projects, tabs))
 }
 
 export function updateConversation(
@@ -291,16 +334,16 @@ export function updateConversation(
   change: Partial<Content> | ((current: Content) => Partial<Content>),
   touch = false,
 ) {
-  const { conversations, activeId, projects } = useChat.getState()
+  const { conversations, activeId, projects, openIds } = useChat.getState()
   const current = conversations.find((item) => item.id === id)
   if (!current) return
   const patch = typeof change === 'function' ? change(current) : change
   const next = { ...current, ...patch, title: current.customTitle ?? titleOf(patch.messages ?? current.messages) }
   if (touch) {
     next.updatedAt = new Date().toISOString()
-    useChat.setState(history([next, ...conversations.filter((item) => item !== current)], activeId, projects))
+    useChat.setState(history([next, ...conversations.filter((item) => item !== current)], activeId, projects, openIds))
   } else {
-    useChat.setState(history(conversations.map((item) => item === current ? next : item), activeId, projects))
+    useChat.setState(history(conversations.map((item) => item === current ? next : item), activeId, projects, openIds))
   }
 }
 
